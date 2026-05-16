@@ -79,6 +79,7 @@ server before any MCP request is accepted.
 | Mechanism | Detail |
 |-----------|--------|
 | Flow | Authorization Code + PKCE (S256). No password grant on the HTTP surface. |
+| Discovery | RFC 9728 `GET /.well-known/oauth-protected-resource` advertises the authorization server; 401s carry `WWW-Authenticate: …, resource_metadata="…"`. RFC 8414 `GET /.well-known/oauth-authorization-server` advertises endpoints. This is the chain claude.ai follows. |
 | DCR | `POST /register` — Dynamic Client Registration stub (RFC 7591). Required by claude.ai before first use. |
 | Token lifetime | Configurable via `MCP_OAUTH_TOKEN_TTL` (default `1h`). No refresh tokens — single-user server, re-auth is cheap. |
 | Redirect URIs | Loopback URIs (`127.0.0.1`, `localhost`, `::1`, any port) always allowed. HTTPS URIs require exact match via `MCP_OAUTH_ALLOWED_REDIRECTS`. |
@@ -113,7 +114,7 @@ directory is excluded from that check so local cert fixtures don't trip it.
 | WP5 | OAuth hardening (PKCE-only, DCR, allowlist, rate limit, alg assertion, configurable TTL) | **Done** |
 | WP6 | Replace 10 tool stubs with real `AppClient.Get` calls | Pending |
 | WP7 | Replace 4 prompt stubs with real grounding logic | Pending |
-| WP8 | Deployment (Dockerfile, compose, reverse proxy, claude.ai DCR handshake) | Pending |
+| WP8 | Deployment (Dockerfile, compose, reverse proxy, RFC 9728 discovery, connector guide) | **Done** |
 | WP9 | Docs reconciliation | Pending |
 
 Tool and prompt handlers currently return placeholder errors. The schemas and
@@ -127,8 +128,9 @@ for the authoritative tracker.
 | Document | Content |
 |----------|---------|
 | [`README.md`](README.md) | MCP server capabilities, configuration, deployment |
+| [`DEPLOYMENT.md`](DEPLOYMENT.md) | Deploy, reverse proxy, Claude discovery handshake, connector setup, troubleshooting |
 | [`contract/api.md`](contract/api.md) | Frozen integration contract — all 10 endpoint shapes, query params, fixtures |
-| [`cmd/smoketest/README.md`](cmd/smoketest/README.md) | End-to-end trust-chain smoke test (21 checks) |
+| [`cmd/smoketest/README.md`](cmd/smoketest/README.md) | End-to-end trust-chain smoke test (22 checks) |
 | [`../docs/mcp-api.md`](../docs/mcp-api.md) | App-side `/api/mcp/v1/*` endpoint reference |
 | [`../MCP_SERVER_SPEC.md`](../MCP_SERVER_SPEC.md) | Full design specification + work-package tracker |
 | [`../ARCHITECTURE.md`](../ARCHITECTURE.md) | Main cycling-coach app architecture |

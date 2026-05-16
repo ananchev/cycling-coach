@@ -112,6 +112,10 @@ these at the `mcp-certs` volume (e.g. `/app/certs/client.crt`). Locally,
 
 ## Deployment
 
+> Full deployment guide — reverse-proxy config, the Claude discovery handshake,
+> step-by-step connector setup, pre-flight verification, and troubleshooting —
+> is in **[`DEPLOYMENT.md`](DEPLOYMENT.md)**. This section is the quick path.
+
 ### Docker (recommended)
 
 Ships as a separate container; the service is already defined in the root
@@ -168,13 +172,14 @@ MCP_PUBLIC_URL=http://localhost:8091 \
 
 With `MCP_OAUTH_SIGNING_KEY` unset, any MCP client connects without auth.
 
-### Connecting claude.ai
+### Connecting Claude
 
-Point a claude.ai custom connector at `MCP_PUBLIC_URL`. claude.ai registers via
-DCR, redirects you through the OAuth approval, and stores the issued token. The
-exact callback URI claude.ai uses must be listed in
-`MCP_OAUTH_ALLOWED_REDIRECTS` (loopback clients like Claude Desktop need no
-allowlist entry).
+Point a custom connector at `MCP_PUBLIC_URL`; Claude registers via DCR,
+discovers the authorization server, and runs the PKCE consent flow. The exact
+hosted callback (`https://claude.ai/api/mcp/auth_callback`) must be in
+`MCP_OAUTH_ALLOWED_REDIRECTS`; Claude Code uses an auto-allowed loopback.
+Full step-by-step, discovery sequence, and troubleshooting:
+**[`DEPLOYMENT.md`](DEPLOYMENT.md)**.
 
 ---
 
@@ -204,7 +209,7 @@ MCP_SERVER_URL=http://localhost:8091 \
   go run ./cmd/smoketest/
 ```
 
-Full reference — all 21 checks and failure-mode examples:
+Full reference — all 22 checks and failure-mode examples:
 [`cmd/smoketest/README.md`](cmd/smoketest/README.md).
 
 ---
@@ -213,8 +218,9 @@ Full reference — all 21 checks and failure-mode examples:
 
 | Document | Content |
 |----------|---------|
+| [`DEPLOYMENT.md`](DEPLOYMENT.md) | Deploy, reverse proxy, the Claude discovery handshake, connector setup, verification, troubleshooting |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Topology, thin-proxy design, security model, request flow, WP status |
-| [`cmd/smoketest/README.md`](cmd/smoketest/README.md) | End-to-end trust-chain smoke test (21 checks) |
+| [`cmd/smoketest/README.md`](cmd/smoketest/README.md) | End-to-end trust-chain smoke test (22 checks) |
 | [`contract/api.md`](contract/api.md) | Frozen integration contract — all 10 endpoint shapes, fixtures |
 | [`../docs/mcp-api.md`](../docs/mcp-api.md) | App-side `/api/mcp/v1/*` endpoint reference |
 | [`../README.md`](../README.md) | Main cycling-coach app overview (the coaching loop) |

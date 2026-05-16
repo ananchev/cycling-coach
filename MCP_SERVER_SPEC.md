@@ -1,9 +1,9 @@
 # MCP Server — Design Specification
 
 > **Status:** Implementation in progress.
-> WP0–WP6 complete; WP7–WP9 pending (see §13).
+> WP0–WP8 complete; WP9 pending (see §13).
 > Per the repo ground rule: the code wins. This document is reconciled after
-> each work package ships. Do not cite sections marked WP7+ as implemented.
+> each work package ships. Do not cite sections marked WP9+ as implemented.
 
 ---
 
@@ -530,15 +530,23 @@ remain protected at the Go level.
 
 ---
 
-## 11. Deployment
+## 11. Deployment (WP8 — done)
 
 - `mcp-server/` builds as a standalone binary: `go build ./cmd/server/`
-- Separate `Dockerfile` in `mcp-server/Dockerfile` *(WP8)*
-- `docker-compose.yml` gains an `mcp` service — no shared DB volume; talks to
-  the app over HTTP only *(WP8)*
-- Reverse proxy: dedicated public origin `mcp.<domain>` (or `/mcp/` path),
-  exempt from the app's mTLS policy, protected by OAuth Bearer + TLS +
-  rate limiting *(WP8)*
+- Separate `Dockerfile` in `mcp-server/Dockerfile`
+- `docker-compose.yml` has an `mcp-server` service — no shared DB volume; talks
+  to the app over HTTP only; mTLS certs via the `mcp-certs` named volume
+- Reverse proxy: dedicated public origin `mcp.<domain>`, exempt from the app's
+  mTLS policy, protected by OAuth Bearer + TLS + in-process rate limiting
+- **Discovery (claude.ai connectivity):** the server implements RFC 9728
+  protected-resource metadata (`GET /.well-known/oauth-protected-resource`) and
+  emits `WWW-Authenticate: …, resource_metadata="…"` on 401, so claude.ai can
+  discover the authorization server. This closed the connectivity blocker
+  flagged in §5.3. `aud`/`resource` enforcement remains intentionally out per
+  §5.3.6 (locked); no refresh tokens per §5.3.4 (watch-item if a client requires
+  them).
+- Full operator guide (reverse proxy, the discovery handshake, connector setup,
+  pre-flight verification, troubleshooting): `mcp-server/DEPLOYMENT.md`
 
 ---
 
@@ -582,8 +590,8 @@ remain protected at the Go level.
 | WP4 | AppClient: `appclient.go` (mTLS HTTP client, `AppError`, `MapAppError`); `appclient_test.go` (real ECDSA cert generation, TLS tests); `main.go` wires `NewAppClient` | **Done** |
 | WP5 | Embedded OAuth 2.1 authorization server; token validation middleware; hardening (§5.3) | **Done** |
 | WP6 | Tool implementations: all 10 tools proxy real `AppClient.Get` calls (`internal/tools.go`); `tools_test.go` covers path/query/shape + `MapAppError` | **Done** |
-| WP7 | Prompt templates: 4 prompts with real grounding tool calls | **Pending** |
-| WP8 | Deployment: `mcp-server/Dockerfile`, `docker-compose` `mcp` service, reverse-proxy config notes | **Pending** |
+| WP7 | Prompt templates: 4 prompts in `internal/prompts.go`, each returns a user message referencing its WP6 grounding tools; `prompts_test.go` covers content/role/defaults | **Done** |
+| WP8 | Deployment: `mcp-server/Dockerfile`, compose `mcp-server` service, RFC 9728 protected-resource metadata + `WWW-Authenticate` discovery pointer (claude.ai AS-discovery blocker), `DEPLOYMENT.md` (reverse proxy + connector guide), smoke test §3 protected-resource check | **Done** |
 | WP9 | Docs reconciliation: update `CLAUDE.md`, `README.md`, mark this spec implemented | **Pending** |
 
 ### Critical Path

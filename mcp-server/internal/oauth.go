@@ -76,6 +76,27 @@ func (o *OAuthServer) Metadata(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ── RFC 9728 protected resource metadata ─────────────────────────────────────
+
+// resourceMetadataURL is the absolute URL of the protected-resource metadata
+// document (RFC 9728), advertised via WWW-Authenticate on 401 responses.
+func (o *OAuthServer) resourceMetadataURL() string {
+	return o.publicURL + "/.well-known/oauth-protected-resource"
+}
+
+// ProtectedResourceMetadata serves GET /.well-known/oauth-protected-resource.
+// The MCP authorization spec requires MCP servers to implement RFC 9728 so
+// clients (claude.ai) can discover the authorization server. The AS is
+// co-hosted at the same origin as this resource server.
+func (o *OAuthServer) ProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+		"resource":                 o.publicURL,
+		"authorization_servers":    []string{o.publicURL},
+		"bearer_methods_supported": []string{"header"},
+	})
+}
+
 // ── Dynamic Client Registration (RFC 7591 stub) ──────────────────────────────
 
 // Register handles POST /register — returns a fixed client_id.
@@ -299,13 +320,15 @@ func (o *OAuthServer) RequireBearer(next http.Handler) http.Handler {
 		auth := r.Header.Get("Authorization")
 		token, ok := strings.CutPrefix(auth, "Bearer ")
 		if !ok || strings.TrimSpace(token) == "" {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="cycling-coach-mcp"`)
+			w.Header().Set("WWW-Authenticate",
+				`Bearer realm="cycling-coach-mcp", resource_metadata="`+o.resourceMetadataURL()+`"`)
 			http.Error(w, `{"error":"missing_token"}`, http.StatusUnauthorized)
 			return
 		}
 		if err := o.verifyJWT(token); err != nil {
 			slog.Debug("bearer token rejected", "err", err)
-			w.Header().Set("WWW-Authenticate", `Bearer realm="cycling-coach-mcp" error="invalid_token"`)
+			w.Header().Set("WWW-Authenticate",
+				`Bearer realm="cycling-coach-mcp", error="invalid_token", resource_metadata="`+o.resourceMetadataURL()+`"`)
 			http.Error(w, `{"error":"invalid_token"}`, http.StatusUnauthorized)
 			return
 		}

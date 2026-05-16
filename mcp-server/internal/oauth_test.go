@@ -622,3 +622,60 @@ func TestOAuth_PKCEFlow_TokenThenBearer_EndToEnd(t *testing.T) {
 		t.Errorf("status = %d, want 200", w2.Code)
 	}
 }
+
+// ── WP8: RFC 9728 protected resource metadata + discovery pointer ────────────
+
+func TestOAuthServer_ProtectedResourceMetadata(t *testing.T) {
+	srv := newTestOAuthServer()
+	req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-protected-resource", nil)
+	rr := httptest.NewRecorder()
+	srv.ProtectedResourceMetadata(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rr.Code)
+	}
+	var body struct {
+		Resource             string   `json:"resource"`
+		AuthorizationServers []string `json:"authorization_servers"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&body); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if body.Resource != "https://mcp.example.com" {
+		t.Errorf("resource = %q, want https://mcp.example.com", body.Resource)
+	}
+	if len(body.AuthorizationServers) != 1 || body.AuthorizationServers[0] != "https://mcp.example.com" {
+		t.Errorf("authorization_servers = %v, want [https://mcp.example.com]", body.AuthorizationServers)
+	}
+}
+
+func TestRequireBearer_401_AdvertisesResourceMetadata(t *testing.T) {
+	srv := newTestOAuthServer()
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+
+	for _, tc := range []struct {
+		name string
+		auth string
+	}{
+		{"missing_token", ""},
+		{"invalid_token", "Bearer not.a.valid.jwt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			rr := httptest.NewRecorder()
+			srv.RequireBearer(inner).ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", rr.Code)
+			}
+			h := rr.Header().Get("WWW-Authenticate")
+			want := `resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource"`
+			if !strings.Contains(h, want) {
+				t.Errorf("WWW-Authenticate = %q, must contain %q", h, want)
+			}
+		})
+	}
+}

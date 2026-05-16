@@ -194,7 +194,8 @@ cross-linked docs:
 | [`docs/mcp-api.md`](docs/mcp-api.md) | The `/api/mcp/v1/*` read-only endpoints the MCP server consumes |
 | [`mcp-server/README.md`](mcp-server/README.md) | MCP server — what you can ask, tool/prompt catalog, configuration, deployment |
 | [`mcp-server/ARCHITECTURE.md`](mcp-server/ARCHITECTURE.md) | MCP server internals — topology, thin-proxy design, security model, request flow |
-| [`mcp-server/cmd/smoketest/README.md`](mcp-server/cmd/smoketest/README.md) | End-to-end trust-chain smoke test (21 checks) |
+| [`mcp-server/DEPLOYMENT.md`](mcp-server/DEPLOYMENT.md) | Deploy the MCP server + connect it to Claude (reverse proxy, discovery, troubleshooting) |
+| [`mcp-server/cmd/smoketest/README.md`](mcp-server/cmd/smoketest/README.md) | End-to-end trust-chain smoke test (22 checks) |
 | [`wyze_sidecar/README.md`](wyze_sidecar/README.md) | Wyze body-metrics sidecar — API, config, why it exists |
 | [`CLAUDE.md`](CLAUDE.md) | Repo conventions and guidance for working in this codebase |
 

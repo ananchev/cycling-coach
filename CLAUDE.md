@@ -86,7 +86,7 @@ testdata/            sample FIT file
 
 ```text
 cmd/server/          MCP server entrypoint
-cmd/smoketest/       end-to-end trust-chain diagnostic (21 checks)
+cmd/smoketest/       end-to-end trust-chain diagnostic (22 checks)
 internal/            config, appclient (mTLS proxy), oauth, ratelimit, server (tools/prompts), shape
 contract/api.md      frozen /api/mcp/v1/* integration contract
 testdata/            mTLS cert fixtures (git-ignored)
@@ -323,7 +323,7 @@ These are admin display helpers only; they do not change the Claude prompt forma
 
 ## Current MCP Integration
 
-Two parts. The app-side API and the MCP server's 10 tools are fully implemented; only the 4 prompt handlers remain stubs (WP7).
+Two parts, both fully implemented: the app-side `/api/mcp/v1/*` API, and the MCP server's 10 tools + 4 prompts. Remaining MCP work is deployment/docs only (WP8/WP9).
 
 ### App side — implemented
 
@@ -333,13 +333,15 @@ Two parts. The app-side API and the MCP server's 10 tools are fully implemented;
 - DTOs intentionally never select excluded fields: `wahoo_tokens`, `wyze_scale_imports.raw_payload_json`, `reports.system_prompt`, `reports.user_prompt`, `reports.full_html`, any credential/env value
 - coverage in `internal/web/mcp_test.go`
 
-### MCP server side — tools done, prompts pending
+### MCP server side — tools and prompts done
 
 - `mcp-server/` is a thin stateless proxy: MCP tool call → `AppClient.Get` → app `/api/mcp/v1/*` → JSON forwarded verbatim as a text result → streamed back
 - two security perimeters: OAuth 2.1 (clients → MCP server) and mTLS + Bearer (MCP server → app via Cloudflare edge)
 - **WP5 complete**: OAuth hardening — Authorization Code + PKCE only (no HTTP password grant), DCR stub, redirect-URI allowlist (loopback always allowed), per-IP rate limit + failed-password lockout, explicit `alg=HS256` JWT assertion, configurable token TTL
 - **WP6 complete**: the 10 tool handlers live in `mcp-server/internal/tools.go` (registered via `addTool` in `server.go`); each builds the app path + query from typed input and proxies through `AppClient.Get`. `get_workout` resolves `wahoo_id`→internal id via the list endpoint; `get_workout`/`get_report` enforce exactly-one-form input. No reshaping — the frozen contract owns the JSON shapes. Coverage in `mcp-server/internal/tools_test.go`
-- **WP7 pending**: the 4 prompt handlers are stubs returning placeholder text
+- **WP7 complete**: the 4 prompt handlers live in `mcp-server/internal/prompts.go` (registered in `server.go`). Each returns one `Role:"user"` message that frames the task from its arguments and instructs the model to call its WP6 grounding tools first. Prompt rendering performs no app calls — stays thin/stateless, can't fail on app downtime. Coverage in `mcp-server/internal/prompts_test.go`
+- **WP8 complete**: `Dockerfile` + compose `mcp-server` service; RFC 9728 protected-resource metadata (`GET /.well-known/oauth-protected-resource`) and the `WWW-Authenticate: …, resource_metadata="…"` pointer on 401 in `RequireBearer` — the MCP-spec-mandated discovery chain claude.ai follows (closed the §5.3 connectivity blocker). Operator/connector guide in `mcp-server/DEPLOYMENT.md`; smoke test §3 gained a protected-resource check (22 total). `aud`/`resource` + refresh tokens remain intentionally out (locked §5.3.6/§5.3.4)
+- **WP9 pending**: final docs reconciliation
 - authoritative work-package tracker: `MCP_SERVER_SPEC.md` §13; architecture summary: `mcp-server/ARCHITECTURE.md`
 - when changing the contract, both `mcp-server/contract/api.md` and the app-side handlers in `internal/web/mcp.go` must move together, and the `/api/mcp/v1/` version prefix must bump on any breaking change
 
@@ -397,6 +399,7 @@ Documentation map (keep these in sync with code, code wins):
 - `docs/mcp-api.md` — app-side `/api/mcp/v1/*` endpoint reference
 - `mcp-server/README.md` — MCP server capabilities, config, deployment
 - `mcp-server/ARCHITECTURE.md` — MCP server internals (topology, proxy design, security)
+- `mcp-server/DEPLOYMENT.md` — deploy, reverse proxy, Claude discovery handshake, connector setup
 - `mcp-server/contract/api.md` — frozen `/api/mcp/v1/*` integration contract
 - `mcp-server/cmd/smoketest/README.md` — end-to-end trust-chain smoke test
 - `MCP_SERVER_SPEC.md` — MCP design spec + work-package tracker

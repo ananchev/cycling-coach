@@ -2,8 +2,9 @@
 //
 //  1. App connectivity  — AppClient (mTLS + Bearer) → cycling-coach /api/mcp/v1/* endpoints
 //  2. OAuth in-process  — OAuthServer token issuance, Bearer validation, alg assertion
-//  3. MCP server e2e   — running MCP server (opt-in): DCR, password-grant negative,
-//     PKCE auth-code flow, no-token/valid-token MCP endpoint checks
+//  3. MCP server e2e   — running MCP server (opt-in): RFC 9728 protected-resource
+//     metadata, DCR, password-grant negative, PKCE auth-code flow,
+//     no-token/valid-token MCP endpoint checks
 //
 // See cmd/smoketest/README.md for configuration and usage.
 package main
@@ -258,14 +259,17 @@ func (s *smokeTest) runMCPSection(mcpURL string) {
 
 	hc := &http.Client{Timeout: callTimeout}
 
-	// 1. OAuth metadata — must advertise registration_endpoint.
+	// 1. RFC 9728 protected resource metadata — required for claude.ai AS discovery.
+	s.protectedResourceCheck(hc, mcpURL)
+
+	// 2. OAuth metadata — must advertise registration_endpoint.
 	s.httpCheck(hc, "GET /.well-known/oauth-authorization-server",
 		"GET", mcpURL+"/.well-known/oauth-authorization-server", nil, "", http.StatusOK)
 
-	// 2. DCR stub — POST /register returns 201 with client_id.
+	// 3. DCR stub — POST /register returns 201 with client_id.
 	s.dcrCheck(hc, mcpURL)
 
-	// 3. Negative: password grant must be rejected (hardening verification).
+	// 4. Negative: password grant must be rejected (hardening verification).
 	s.httpCheck(hc, "POST /oauth/token — password grant → 400",
 		"POST", mcpURL+"/oauth/token",
 		map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
@@ -278,14 +282,13 @@ func (s *smokeTest) runMCPSection(mcpURL string) {
 		return
 	}
 
-	// 4. PKCE auth-code flow → JWT (drives the real auth path, no HTTP password grant).
+	// 5. PKCE auth-code flow → JWT (drives the real auth path, no HTTP password grant).
 	tok := s.pkceFlowCheck(hc, mcpURL)
 
-	// 5. No token → 401.
-	s.httpCheck(hc, "POST /mcp — no token → 401",
-		"POST", mcpURL+"/mcp", nil, "", http.StatusUnauthorized)
+	// 6. No token → 401 + RFC 9728 discovery pointer in WWW-Authenticate.
+	s.noTokenChallengeCheck(hc, mcpURL)
 
-	// 6. Valid token → not 401.
+	// 7. Valid token → not 401.
 	if tok != "" {
 		s.httpCheckNot(hc, "POST /mcp — valid token → not 401",
 			"POST", mcpURL+"/mcp", map[string]string{"Authorization": "Bearer " + tok},
@@ -312,6 +315,60 @@ func (s *smokeTest) dcrCheck(hc *http.Client, mcpURL string) {
 		detail = truncate(body, 80)
 	}
 	s.record(ok, label, status, detail, dur)
+}
+
+// protectedResourceCheck verifies the RFC 9728 metadata document is reachable
+// AND well-formed: status 200 and a non-empty authorization_servers array.
+// A reverse proxy returning a 200 HTML page would fail the body assertion.
+func (s *smokeTest) protectedResourceCheck(hc *http.Client, mcpURL string) {
+	label := "GET /.well-known/oauth-protected-resource"
+	start := time.Now()
+	status, body, err := httpDo(hc, "GET", mcpURL+"/.well-known/oauth-protected-resource", nil, "")
+	dur := time.Since(start)
+	if err != nil {
+		s.record(false, label, 0, err.Error(), dur)
+		return
+	}
+	var doc struct {
+		Resource             string   `json:"resource"`
+		AuthorizationServers []string `json:"authorization_servers"`
+	}
+	jsonErr := json.Unmarshal([]byte(body), &doc)
+	ok := status == http.StatusOK && jsonErr == nil && len(doc.AuthorizationServers) > 0
+	detail := truncate(body, 80)
+	if ok {
+		detail = fmt.Sprintf("authorization_servers=%v", doc.AuthorizationServers)
+	}
+	s.record(ok, label, status, detail, dur)
+}
+
+// noTokenChallengeCheck verifies an unauthenticated /mcp request returns 401
+// AND a WWW-Authenticate header carrying the resource_metadata pointer — the
+// exact mechanism claude.ai uses to discover the authorization server. Status
+// alone is insufficient: a proxy stripping the header still yields 401.
+func (s *smokeTest) noTokenChallengeCheck(hc *http.Client, mcpURL string) {
+	label := "POST /mcp — no token → 401 + resource_metadata"
+	start := time.Now()
+	req, err := http.NewRequest(http.MethodPost, mcpURL+"/mcp", nil)
+	if err != nil {
+		s.record(false, label, 0, err.Error(), time.Since(start))
+		return
+	}
+	resp, err := hc.Do(req)
+	dur := time.Since(start)
+	if err != nil {
+		s.record(false, label, 0, err.Error(), dur)
+		return
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body) //nolint:errcheck
+	wwwAuth := resp.Header.Get("WWW-Authenticate")
+	ok := resp.StatusCode == http.StatusUnauthorized && strings.Contains(wwwAuth, "resource_metadata=")
+	detail := truncate(wwwAuth, 80)
+	if ok {
+		detail = "WWW-Authenticate advertises resource_metadata"
+	}
+	s.record(ok, label, resp.StatusCode, detail, dur)
 }
 
 // pkceFlowCheck drives the full auth-code + PKCE flow against the running server

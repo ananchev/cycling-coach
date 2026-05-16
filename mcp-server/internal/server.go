@@ -1,8 +1,6 @@
 package internal
 
 import (
-	"context"
-
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -147,9 +145,7 @@ func registerPrompts(s *mcp.Server) {
 		Arguments: []*mcp.PromptArgument{
 			{Name: "last_days", Description: "Number of days to look back (default 28).", Required: false},
 		},
-	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		return promptStub("review-recent-training", "WP7"), nil
-	})
+	}, promptReviewRecentTraining)
 
 	s.AddPrompt(&mcp.Prompt{
 		Name:        "plan-outdoor-ride",
@@ -160,9 +156,7 @@ func registerPrompts(s *mcp.Server) {
 			{Name: "date", Description: "Planned date (YYYY-MM-DD).", Required: false},
 			{Name: "notes", Description: "Any extra context (weather, goals, concerns).", Required: false},
 		},
-	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		return promptStub("plan-outdoor-ride", "WP7"), nil
-	})
+	}, promptPlanOutdoorRide)
 
 	s.AddPrompt(&mcp.Prompt{
 		Name:        "equipment-advice",
@@ -170,9 +164,7 @@ func registerPrompts(s *mcp.Server) {
 		Arguments: []*mcp.PromptArgument{
 			{Name: "topic", Description: "Topic to discuss (e.g. tyres, gearing, bike fit, nutrition products).", Required: true},
 		},
-	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		return promptStub("equipment-advice", "WP7"), nil
-	})
+	}, promptEquipmentAdvice)
 
 	s.AddPrompt(&mcp.Prompt{
 		Name:        "explain-workout",
@@ -180,21 +172,5 @@ func registerPrompts(s *mcp.Server) {
 		Arguments: []*mcp.PromptArgument{
 			{Name: "workout_ref", Description: "Workout ID or date (YYYY-MM-DD) to look up.", Required: true},
 		},
-	}, func(_ context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-		return promptStub("explain-workout", "WP7"), nil
-	})
-}
-
-// promptStub returns a placeholder prompt result for WP3.
-// WP7 replaces each stub with real tool pre-pulling and message construction.
-func promptStub(name, wp string) *mcp.GetPromptResult {
-	return &mcp.GetPromptResult{
-		Description: name,
-		Messages: []*mcp.PromptMessage{
-			{
-				Role:    "user",
-				Content: &mcp.TextContent{Text: "Prompt template not yet implemented — " + wp},
-			},
-		},
-	}
+	}, promptExplainWorkout)
 }

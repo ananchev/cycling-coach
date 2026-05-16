@@ -53,14 +53,15 @@ auth-code + PKCE flow (no HTTP password grant), and MCP endpoint auth.
 
 | Check | Notes |
 |-------|-------|
+| Protected resource metadata | `GET /.well-known/oauth-protected-resource` returns `200` **and** JSON with a non-empty `authorization_servers` array (RFC 9728 — required for claude.ai AS discovery; body is parsed, not just status) |
 | OAuth metadata endpoint | `GET /.well-known/oauth-authorization-server` returns JSON including `registration_endpoint` |
 | DCR stub | `POST /register` returns `201` with a `client_id` |
 | Password grant rejected | `POST /oauth/token` with `grant_type=password` must return `400 unsupported_grant_type` |
 | PKCE auth-code flow → JWT | `POST /oauth/authorize` → parse code from redirect → `POST /oauth/token` with verifier; JWT issued |
-| No token → 401 | `POST /mcp` without Bearer is rejected |
+| No token → 401 + discovery pointer | `POST /mcp` without Bearer returns `401` **and** a `WWW-Authenticate` header containing `resource_metadata=` (the pointer claude.ai follows to start discovery; header is asserted, not just status) |
 | Valid token → not 401 | `POST /mcp` with PKCE-issued Bearer reaches the MCP handler |
 
-Checks 4–6 are skipped when `MCP_OAUTH_SIGNING_KEY` is not set.
+Checks 5–7 are skipped when `MCP_OAUTH_SIGNING_KEY` is not set.
 
 ---
 
@@ -210,15 +211,16 @@ MCP_APP_BASE_URL=… MCP_APP_API_KEY=… /tmp/smoketest
 
   [MCP SERVER]  http://localhost:8091
 
+  ✓  GET /.well-known/oauth-protected-resource         200    3ms  authorization_servers=[https://mcp.example.com]
   ✓  GET /.well-known/oauth-authorization-server       200    4ms
   ✓  POST /register (DCR stub)                         201    2ms  client_id present
   ✓  POST /oauth/token — password grant → 400          400    1ms
   ✓  PKCE auth-code flow → JWT                         200    6ms  JWT issued
-  ✓  POST /mcp — no token → 401                        401    2ms
+  ✓  POST /mcp — no token → 401 + resource_metadata    401    2ms  WWW-Authenticate advertises resource_metadata
   ✓  POST /mcp — valid token → not 401                 415    8ms
 
 ────────────────────────────────────────────────────────────
-  21/21 checks passed
+  22/22 checks passed
 ────────────────────────────────────────────────────────────
 ```
 
@@ -236,7 +238,7 @@ MCP_APP_BASE_URL=… MCP_APP_API_KEY=… /tmp/smoketest
   -  GET /api/mcp/v1/workouts/{id}         skipped: list call failed
 ```
 
-**What a blocked redirect URI looks like** (allowlist active — Section 3 check 4):
+**What a blocked redirect URI looks like** (allowlist active — Section 3 check 5):
 ```
   ✗  PKCE auth-code flow → JWT             400    3ms  authorize: expected 302, got 400
 ```

@@ -33,6 +33,7 @@ func main() {
 	mux := http.NewServeMux()
 
 	// OAuth endpoints (no auth required on these routes).
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", oauthSrv.ProtectedResourceMetadata)
 	mux.HandleFunc("GET /.well-known/oauth-authorization-server", oauthSrv.Metadata)
 	mux.HandleFunc("POST /register", oauthSrv.Register)
 	mux.HandleFunc("GET /oauth/authorize", oauthSrv.AuthorizeForm)
