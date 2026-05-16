@@ -2,7 +2,13 @@
 
 ## Ground Rule
 
-The current Go implementation is authoritative. If this file, `README.md`, or `ARCHITECTURE.md` disagrees with the code, follow the code.
+The current Go implementation is authoritative. If this file, `README.md`, `ARCHITECTURE.md`, `MCP_SERVER_SPEC.md`, the `docs/` folder, or any per-module README disagrees with the code, follow the code.
+
+The repository contains three deployable units, each with its own code-authoritative scope:
+
+- the **cycling-coach app** (root Go module `cycling-coach`)
+- the **MCP server** (`mcp-server/` — a separate Go module, shares no packages with the app)
+- the **Wyze sidecar** (`wyze_sidecar/` — a small Python service)
 
 ## What This Project Is
 
@@ -16,8 +22,11 @@ A personal cycling training assistant that currently:
 6. Imports Wyze body metrics through a Python sidecar
 7. Generates report/plan periods with Claude
 8. Stores rendered HTML in SQLite and optionally delivers summaries to Telegram
+9. Exposes a read-only `/api/mcp/v1/*` JSON API, consumed by a separate MCP server that lets Claude (claude.ai / Desktop / Code) hold data-grounded coaching conversations
 
 ## Current Stack
+
+### cycling-coach app (root module)
 
 - Language: Go 1.24 in `go.mod`
 - HTTP: `github.com/go-chi/chi/v5`
@@ -29,7 +38,33 @@ A personal cycling training assistant that currently:
 - Logging: `log/slog`
 - Claude API: raw `net/http`
 
+### MCP server (`mcp-server/` module)
+
+- Language: Go 1.25 in `mcp-server/go.mod`
+- MCP SDK: `github.com/modelcontextprotocol/go-sdk`
+- Transport: Streamable HTTP (no stdio)
+- Embedded OAuth 2.1 authorization server (raw `net/http`, HMAC-SHA256 JWT)
+- No SQLite, no FIT parsing — thin stateless proxy to the app's `/api/mcp/v1/*`
+
+### Wyze sidecar (`wyze_sidecar/`)
+
+- Language: Python 3.12, stdlib `http.server` (no framework)
+- `wyze-sdk` for scale access
+
 ## Current Layout
+
+### Repository top level
+
+```text
+cmd/ internal/ config/   the cycling-coach app (root Go module)
+mcp-server/               MCP server — separate Go module
+wyze_sidecar/             Wyze body-metrics sidecar — Python
+docs/                     api.md (HTTP API) + mcp-api.md (/api/mcp/v1/* reference)
+testdata/                 sample FIT file (app-level)
+ARCHITECTURE.md README.md CLAUDE.md MCP_SERVER_SPEC.md
+```
+
+### cycling-coach app
 
 ```text
 cmd/server/          main entrypoint
@@ -42,9 +77,19 @@ internal/reporting/  prompt assembly, Claude calls, rendering, delivery, profile
 internal/scheduler/  cron wiring
 internal/storage/    SQLite migrations and CRUD helpers
 internal/wyze/       Wyze sidecar client and importer
-internal/web/        router, handlers, middleware, admin UI, SSE log stream
+internal/web/        router, handlers, middleware, admin UI, SSE log stream, mcp.go (read-only /api/mcp/v1/* API)
 config/              seed athlete profile
 testdata/            sample FIT file
+```
+
+### MCP server (`mcp-server/`)
+
+```text
+cmd/server/          MCP server entrypoint
+cmd/smoketest/       end-to-end trust-chain diagnostic (21 checks)
+internal/            config, appclient (mTLS proxy), oauth, ratelimit, server (tools/prompts), shape
+contract/api.md      frozen /api/mcp/v1/* integration contract
+testdata/            mTLS cert fixtures (git-ignored)
 ```
 
 ## Current Runtime Wiring
@@ -62,7 +107,9 @@ testdata/            sample FIT file
 - Claude provider and report orchestrator
 - optional Telegram delivery service and inbound Telegram bot
 - optional cron scheduler
-- HTTP router
+- HTTP router, including the read-only `/api/mcp/v1/*` routes (`mountMCPRoutes`, Bearer-gated by `MCP_API_KEY`)
+
+The MCP server is a separate process with its own entrypoint (`mcp-server/cmd/server/main.go`); it is not wired by the app's `main.go`.
 
 ## Current Config Surface
 
@@ -75,18 +122,23 @@ testdata/            sample FIT file
 - `TELEGRAM_BOT_TOKEN`
 - `TELEGRAM_CHAT_ID`
 - `ANTHROPIC_API_KEY`
-- `ANTHROPIC_MODEL`
+- `ANTHROPIC_MODEL` (defaults to `claude-sonnet-4-20250514`)
 - `SERVER_ADDR`
 - `BASE_URL`
 - `DATABASE_PATH`
 - `FIT_FILES_PATH`
 - `ATHLETE_PROFILE_PATH`
+- `MCP_API_KEY` — when non-empty, every `/api/mcp/v1/*` request must carry `Authorization: Bearer <MCP_API_KEY>`; empty disables the check (local dev). Defence-in-depth behind Cloudflare mTLS.
 - `WYZE_SIDECAR_URL`
 - `WYZE_EMAIL`
 - `WYZE_PASSWORD`
 - `WYZE_KEY_ID`
 - `WYZE_API_KEY`
 - `WYZE_TOTP_KEY`
+
+### MCP server env vars
+
+The MCP server is a separate module with its own configuration. The full list and a ready template live in `mcp-server/.env.example`; behaviour is documented in `mcp-server/README.md`. Key point: `mcp-server`'s `MCP_APP_API_KEY` must equal the app's `MCP_API_KEY`.
 
 ### Scheduler env vars
 
@@ -201,6 +253,19 @@ Implemented routes:
 - `/api/wyze/conflicts/{id}`
 - `/api/logs/stream`
 
+Read-only MCP API (registered by `mountMCPRoutes`, all `GET`, Bearer-gated by `MCP_API_KEY`):
+
+- `/api/mcp/v1/profile`
+- `/api/mcp/v1/zone-config`
+- `/api/mcp/v1/workouts`
+- `/api/mcp/v1/workouts/{id}`
+- `/api/mcp/v1/block-context`
+- `/api/mcp/v1/progress`
+- `/api/mcp/v1/notes`
+- `/api/mcp/v1/body-metrics`
+- `/api/mcp/v1/reports`
+- `/api/mcp/v1/reports/{id}`
+
 Not implemented despite older docs:
 
 - `GET /api/profile`
@@ -256,6 +321,28 @@ These are admin display helpers only; they do not change the Claude prompt forma
   - body water
   - BMR
 
+## Current MCP Integration
+
+Two parts. The app-side API is fully implemented; the MCP server's tool/prompt handlers are not yet.
+
+### App side — implemented
+
+- `internal/web/mcp.go` implements all 10 read-only `/api/mcp/v1/*` handlers plus the `mcpBearerAuth` middleware
+- `mcpBearerAuth(key)` enforces a static `Authorization: Bearer <key>` when `MCP_API_KEY` is non-empty; empty key = no-op pass-through (local dev)
+- the frozen request/response contract is `mcp-server/contract/api.md`; app-side reference is `docs/mcp-api.md`
+- DTOs intentionally never select excluded fields: `wahoo_tokens`, `wyze_scale_imports.raw_payload_json`, `reports.system_prompt`, `reports.user_prompt`, `reports.full_html`, any credential/env value
+- coverage in `internal/web/mcp_test.go`
+
+### MCP server side — partially implemented
+
+- `mcp-server/` is a thin stateless proxy: MCP tool call → `AppClient.Get` → app `/api/mcp/v1/*` → response shaping → stream back
+- two security perimeters: OAuth 2.1 (clients → MCP server) and mTLS + Bearer (MCP server → app via Cloudflare edge)
+- **WP5 complete**: OAuth hardening — Authorization Code + PKCE only (no HTTP password grant), DCR stub, redirect-URI allowlist (loopback always allowed), per-IP rate limit + failed-password lockout, explicit `alg=HS256` JWT assertion, configurable token TTL
+- **WP6 pending**: the 10 tool handlers in `mcp-server/internal/server.go` are stubs returning `"not yet implemented — WP6"`; schemas/input types are final
+- **WP7 pending**: the 4 prompt handlers are stubs returning placeholder text
+- authoritative work-package tracker: `MCP_SERVER_SPEC.md` §13; architecture summary: `mcp-server/ARCHITECTURE.md`
+- when changing the contract, both `mcp-server/contract/api.md` and the app-side handlers in `internal/web/mcp.go` must move together, and the `/api/mcp/v1/` version prefix must bump on any breaking change
+
 ## Conventions
 
 - Use standard Go formatting
@@ -279,11 +366,18 @@ Relevant current coverage exists for:
 - profile patching (section finding, patch application, week metrics computation)
 - Telegram sender and RPE parsing
 - SSE log stream
+- read-only MCP API handlers and Bearer auth (`internal/web/mcp_test.go`)
 
-Run:
+Run (cycling-coach app):
 
 ```bash
 go test ./...
+```
+
+The MCP server is a separate module with its own suite (OAuth token/PKCE/Bearer/alg/rate-limit, AppClient mTLS + error mapping, module-boundary guard):
+
+```bash
+cd mcp-server && go test ./...
 ```
 
 ## Cleanup Guidance
@@ -294,3 +388,18 @@ When cleaning up docs or dead assets:
 - do not revive outdated design assumptions in docs
 - explicitly label inactive assets and stale plans as inactive
 - remove dead files only in focused cleanup changes, not mixed with behavior work
+
+Documentation map (keep these in sync with code, code wins):
+
+- `README.md` — user-facing app overview (the two loops); links out, does not duplicate detail
+- `ARCHITECTURE.md` — implementation-aligned app architecture
+- `docs/api.md` — full HTTP route table + curl examples
+- `docs/mcp-api.md` — app-side `/api/mcp/v1/*` endpoint reference
+- `mcp-server/README.md` — MCP server capabilities, config, deployment
+- `mcp-server/ARCHITECTURE.md` — MCP server internals (topology, proxy design, security)
+- `mcp-server/contract/api.md` — frozen `/api/mcp/v1/*` integration contract
+- `mcp-server/cmd/smoketest/README.md` — end-to-end trust-chain smoke test
+- `MCP_SERVER_SPEC.md` — MCP design spec + work-package tracker
+- `wyze_sidecar/README.md` — sidecar API, config, rationale
+
+When a section grows long or technical, prefer extracting it to the matching doc above and cross-linking, rather than expanding the user-facing README.
