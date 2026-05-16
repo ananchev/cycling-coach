@@ -13,14 +13,18 @@ import (
 	"time"
 )
 
-// newTestOAuthServer returns an OAuthServer wired with fixed test credentials.
+// newTestOAuthServer returns an OAuthServer with fixed test credentials and a
+// one-entry redirect allowlist so tests exercise both exact-match and loopback
+// paths.
 func newTestOAuthServer() *OAuthServer {
 	return NewOAuthServer(&Config{
-		AppBaseURL:      "https://app.example.com",
-		PublicURL:       "https://mcp.example.com",
-		OAuthUser:       "athlete",
-		OAuthPassword:   "secret",
-		OAuthSigningKey: "test-signing-key-32-bytes-minimum",
+		AppBaseURL:            "https://app.example.com",
+		PublicURL:             "https://mcp.example.com",
+		OAuthUser:             "athlete",
+		OAuthPassword:         "secret",
+		OAuthSigningKey:       "test-signing-key-32-bytes-minimum",
+		OAuthTokenTTL:         time.Hour,
+		OAuthAllowedRedirects: []string{"https://cb.example.com/callback"},
 	})
 }
 
@@ -40,7 +44,7 @@ func buildExpiredJWT(t *testing.T, key []byte, issuer string) string {
 		"sub": "athlete",
 		"iss": issuer,
 		"iat": time.Now().Add(-2 * time.Hour).Unix(),
-		"exp": time.Now().Add(-time.Hour).Unix(), // already expired
+		"exp": time.Now().Add(-time.Hour).Unix(),
 	})
 	claims := base64.RawURLEncoding.EncodeToString(payload)
 	unsigned := hdr + "." + claims
@@ -48,6 +52,30 @@ func buildExpiredJWT(t *testing.T, key []byte, issuer string) string {
 	mac.Write([]byte(unsigned))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return unsigned + "." + sig
+}
+
+// obtainCode runs AuthorizeSubmit in-process and returns the issued code.
+func obtainCode(t *testing.T, srv *OAuthServer, challenge, redirectURI string) string {
+	t.Helper()
+	form := url.Values{
+		"redirect_uri":   {redirectURI},
+		"state":          {"s"},
+		"code_challenge": {challenge},
+		"password":       {"secret"},
+	}
+	r := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	srv.AuthorizeSubmit(w, r)
+	if w.Code != http.StatusFound {
+		t.Fatalf("authorize: status = %d: %s", w.Code, w.Body.String())
+	}
+	parsed, _ := url.Parse(w.Header().Get("Location"))
+	code := parsed.Query().Get("code")
+	if code == "" {
+		t.Fatal("no code in redirect")
+	}
+	return code
 }
 
 // ── Metadata ─────────────────────────────────────────────────────────────────
@@ -67,7 +95,8 @@ func TestOAuthServer_Metadata_ReturnsRequiredFields(t *testing.T) {
 	}
 	for _, key := range []string{
 		"issuer", "authorization_endpoint", "token_endpoint",
-		"response_types_supported", "code_challenge_methods_supported",
+		"registration_endpoint", "response_types_supported",
+		"code_challenge_methods_supported",
 	} {
 		if body[key] == nil {
 			t.Errorf("missing field %q in metadata", key)
@@ -78,35 +107,124 @@ func TestOAuthServer_Metadata_ReturnsRequiredFields(t *testing.T) {
 	}
 }
 
+func TestOAuthServer_Metadata_GrantTypesExcludePassword(t *testing.T) {
+	srv := newTestOAuthServer()
+	req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
+	rr := httptest.NewRecorder()
+	srv.Metadata(rr, req)
+
+	var body map[string]any
+	json.NewDecoder(rr.Body).Decode(&body)
+	grants, _ := body["grant_types_supported"].([]any)
+	for _, g := range grants {
+		if g == "password" {
+			t.Error("metadata must not advertise password grant type")
+		}
+	}
+}
+
+// ── DCR stub ─────────────────────────────────────────────────────────────────
+
+func TestOAuthServer_Register_ReturnsClientID(t *testing.T) {
+	srv := newTestOAuthServer()
+	body := `{"client_name":"test-client","redirect_uris":["http://localhost:9999/cb"]}`
+	req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	srv.Register(rr, req)
+
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", rr.Code)
+	}
+	var resp map[string]any
+	json.NewDecoder(rr.Body).Decode(&resp)
+	if _, ok := resp["client_id"]; !ok {
+		t.Error("response missing client_id")
+	}
+}
+
 // ── AuthorizeForm (GET) ───────────────────────────────────────────────────────
 
-func TestOAuthServer_AuthorizeForm_ValidParams_ReturnsForm(t *testing.T) {
+func TestOAuthServer_AuthorizeForm_AllowlistedRedirect_ReturnsForm(t *testing.T) {
 	srv := newTestOAuthServer()
 	_, challenge := testPKCE()
-	req := httptest.NewRequest(http.MethodGet,
-		"/oauth/authorize?response_type=code&redirect_uri=https://cb.example.com&code_challenge="+
-			challenge+"&code_challenge_method=S256",
-		nil)
+	q := url.Values{
+		"response_type":         {"code"},
+		"redirect_uri":          {"https://cb.example.com/callback"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
 	rr := httptest.NewRecorder()
 	srv.AuthorizeForm(rr, req)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rr.Code)
 	}
-	body := rr.Body.String()
-	if !strings.Contains(body, `<form method="POST">`) {
+	b := rr.Body.String()
+	if !strings.Contains(b, `<form method="POST">`) {
 		t.Error("expected HTML form in response")
 	}
-	if !strings.Contains(body, challenge) {
+	if !strings.Contains(b, challenge) {
 		t.Error("expected code_challenge embedded in form")
+	}
+}
+
+func TestOAuthServer_AuthorizeForm_LoopbackRedirects_Allowed(t *testing.T) {
+	srv := newTestOAuthServer()
+	_, challenge := testPKCE()
+	for _, loopback := range []string{
+		"http://127.0.0.1:9999/cb",
+		"http://localhost:8080/callback",
+		"http://[::1]:12345/cb",
+	} {
+		q := url.Values{
+			"response_type":         {"code"},
+			"redirect_uri":          {loopback},
+			"code_challenge":        {challenge},
+			"code_challenge_method": {"S256"},
+		}
+		req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
+		rr := httptest.NewRecorder()
+		srv.AuthorizeForm(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Errorf("loopback %q: status = %d, want 200", loopback, rr.Code)
+		}
+	}
+}
+
+func TestOAuthServer_AuthorizeForm_BlockedRedirectURI_Returns400(t *testing.T) {
+	srv := newTestOAuthServer()
+	_, challenge := testPKCE()
+	q := url.Values{
+		"response_type":         {"code"},
+		"redirect_uri":          {"https://evil.com/steal"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
+	rr := httptest.NewRecorder()
+	srv.AuthorizeForm(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 for blocked redirect_uri", rr.Code)
+	}
+	var body map[string]string
+	json.NewDecoder(rr.Body).Decode(&body)
+	if body["error"] != "invalid_request" {
+		t.Errorf("error = %q, want invalid_request", body["error"])
 	}
 }
 
 func TestOAuthServer_AuthorizeForm_WrongResponseType_Returns400(t *testing.T) {
 	srv := newTestOAuthServer()
-	req := httptest.NewRequest(http.MethodGet,
-		"/oauth/authorize?response_type=token&redirect_uri=https://cb.example.com&code_challenge=x&code_challenge_method=S256",
-		nil)
+	q := url.Values{
+		"response_type":         {"token"},
+		"redirect_uri":          {"https://cb.example.com/callback"},
+		"code_challenge":        {"x"},
+		"code_challenge_method": {"S256"},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
 	rr := httptest.NewRecorder()
 	srv.AuthorizeForm(rr, req)
 	if rr.Code != http.StatusBadRequest {
@@ -116,9 +234,12 @@ func TestOAuthServer_AuthorizeForm_WrongResponseType_Returns400(t *testing.T) {
 
 func TestOAuthServer_AuthorizeForm_MissingCodeChallenge_Returns400(t *testing.T) {
 	srv := newTestOAuthServer()
-	req := httptest.NewRequest(http.MethodGet,
-		"/oauth/authorize?response_type=code&redirect_uri=https://cb.example.com&code_challenge_method=S256",
-		nil)
+	q := url.Values{
+		"response_type":         {"code"},
+		"redirect_uri":          {"https://cb.example.com/callback"},
+		"code_challenge_method": {"S256"},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
 	rr := httptest.NewRecorder()
 	srv.AuthorizeForm(rr, req)
 	if rr.Code != http.StatusBadRequest {
@@ -128,9 +249,13 @@ func TestOAuthServer_AuthorizeForm_MissingCodeChallenge_Returns400(t *testing.T)
 
 func TestOAuthServer_AuthorizeForm_PlainChallengeMethod_Returns400(t *testing.T) {
 	srv := newTestOAuthServer()
-	req := httptest.NewRequest(http.MethodGet,
-		"/oauth/authorize?response_type=code&redirect_uri=https://cb.example.com&code_challenge=x&code_challenge_method=plain",
-		nil)
+	q := url.Values{
+		"response_type":         {"code"},
+		"redirect_uri":          {"https://cb.example.com/callback"},
+		"code_challenge":        {"x"},
+		"code_challenge_method": {"plain"},
+	}
+	req := httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil)
 	rr := httptest.NewRecorder()
 	srv.AuthorizeForm(rr, req)
 	if rr.Code != http.StatusBadRequest {
@@ -191,31 +316,24 @@ func TestOAuthServer_AuthorizeSubmit_CorrectPassword_RedirectsWithCode(t *testin
 	}
 }
 
-// ── Token — Authorization Code flow ─────────────────────────────────────────
-
-// obtainCode is a test helper that runs the full authorize POST and returns the code.
-func obtainCode(t *testing.T, srv *OAuthServer, challenge, redirectURI string) string {
-	t.Helper()
+func TestOAuthServer_AuthorizeSubmit_BlockedRedirectURI_Returns400(t *testing.T) {
+	srv := newTestOAuthServer()
+	_, challenge := testPKCE()
 	form := url.Values{
-		"redirect_uri":   {redirectURI},
-		"state":          {"s"},
+		"redirect_uri":   {"https://evil.com/steal"},
 		"code_challenge": {challenge},
 		"password":       {"secret"},
 	}
-	r := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))
-	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	w := httptest.NewRecorder()
-	srv.AuthorizeSubmit(w, r)
-	if w.Code != http.StatusFound {
-		t.Fatalf("authorize: status = %d: %s", w.Code, w.Body.String())
+	req := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	srv.AuthorizeSubmit(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rr.Code)
 	}
-	parsed, _ := url.Parse(w.Header().Get("Location"))
-	code := parsed.Query().Get("code")
-	if code == "" {
-		t.Fatal("no code in redirect")
-	}
-	return code
 }
+
+// ── Token — Authorization Code flow ─────────────────────────────────────────
 
 func TestOAuthServer_Token_AuthCode_ValidFlow_IssuesToken(t *testing.T) {
 	srv := newTestOAuthServer()
@@ -269,7 +387,6 @@ func TestOAuthServer_Token_AuthCode_WrongVerifier_Returns401(t *testing.T) {
 func TestOAuthServer_Token_AuthCode_ExpiredCode_Returns401(t *testing.T) {
 	srv := newTestOAuthServer()
 
-	// Inject an already-expired code directly.
 	srv.mu.Lock()
 	srv.codes["expired-code"] = &pendingCode{
 		redirectURI: "https://cb.example.com/callback",
@@ -315,13 +432,13 @@ func TestOAuthServer_Token_AuthCode_ReusedCode_Returns401(t *testing.T) {
 		t.Fatalf("first exchange: status = %d, want 200", got)
 	}
 	if got := exchange(); got != http.StatusUnauthorized {
-		t.Fatalf("second exchange: status = %d, want 401 (code is single-use)", got)
+		t.Fatalf("second exchange: status = %d, want 401 (single-use)", got)
 	}
 }
 
-// ── Token — ROPC (password grant) ───────────────────────────────────────────
+// ── Token — password grant removed ──────────────────────────────────────────
 
-func TestOAuthServer_Token_ROPC_ValidCredentials_IssuesToken(t *testing.T) {
+func TestOAuthServer_Token_PasswordGrant_Returns400(t *testing.T) {
 	srv := newTestOAuthServer()
 	form := url.Values{
 		"grant_type": {"password"},
@@ -333,30 +450,13 @@ func TestOAuthServer_Token_ROPC_ValidCredentials_IssuesToken(t *testing.T) {
 	rr := httptest.NewRecorder()
 	srv.Token(rr, req)
 
-	if rr.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200: %s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 (password grant removed)", rr.Code)
 	}
-	var resp map[string]any
-	json.NewDecoder(rr.Body).Decode(&resp)
-	if tok, _ := resp["access_token"].(string); tok == "" {
-		t.Error("expected access_token in response")
-	}
-}
-
-func TestOAuthServer_Token_ROPC_InvalidPassword_Returns401(t *testing.T) {
-	srv := newTestOAuthServer()
-	form := url.Values{
-		"grant_type": {"password"},
-		"username":   {"athlete"},
-		"password":   {"wrong"},
-	}
-	req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	rr := httptest.NewRecorder()
-	srv.Token(rr, req)
-
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("status = %d, want 401", rr.Code)
+	var body map[string]string
+	json.NewDecoder(rr.Body).Decode(&body)
+	if body["error"] != "unsupported_grant_type" {
+		t.Errorf("error = %q, want unsupported_grant_type", body["error"])
 	}
 }
 
@@ -460,23 +560,42 @@ func TestRequireBearer_ExpiredToken_Returns401(t *testing.T) {
 	}
 }
 
-// ── End-to-end: ROPC token → RequireBearer ───────────────────────────────────
-
-func TestOAuth_ROPC_TokenThenBearer_EndToEnd(t *testing.T) {
+func TestRequireBearer_WrongAlgJWT_Returns401(t *testing.T) {
 	srv := newTestOAuthServer()
+	wrongAlgTok := BuildWrongAlgJWT(srv)
 
-	// 1. Obtain token via ROPC.
-	form := url.Values{
-		"grant_type": {"password"},
-		"username":   {"athlete"},
-		"password":   {"secret"},
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+wrongAlgTok)
+	rr := httptest.NewRecorder()
+	srv.RequireBearer(inner).ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401 for wrong-alg token", rr.Code)
 	}
-	r1 := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
+}
+
+// ── End-to-end: PKCE flow → RequireBearer ────────────────────────────────────
+
+func TestOAuth_PKCEFlow_TokenThenBearer_EndToEnd(t *testing.T) {
+	srv := newTestOAuthServer()
+	verifier, challenge := testPKCE()
+	redirectURI := "https://cb.example.com/callback"
+
+	// 1. Exchange auth code for token.
+	code := obtainCode(t, srv, challenge, redirectURI)
+	tokenForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"code_verifier": {verifier},
+		"redirect_uri":  {redirectURI},
+	}
+	r1 := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(tokenForm.Encode()))
 	r1.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w1 := httptest.NewRecorder()
 	srv.Token(w1, r1)
 	if w1.Code != http.StatusOK {
-		t.Fatalf("token: status = %d", w1.Code)
+		t.Fatalf("token exchange: status = %d: %s", w1.Code, w1.Body.String())
 	}
 	var tokenResp map[string]any
 	json.NewDecoder(w1.Body).Decode(&tokenResp)
@@ -485,7 +604,7 @@ func TestOAuth_ROPC_TokenThenBearer_EndToEnd(t *testing.T) {
 		t.Fatal("no access_token in response")
 	}
 
-	// 2. Use token as Bearer on a protected request.
+	// 2. Use token as Bearer.
 	called := false
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called = true
@@ -497,7 +616,7 @@ func TestOAuth_ROPC_TokenThenBearer_EndToEnd(t *testing.T) {
 	srv.RequireBearer(inner).ServeHTTP(w2, r2)
 
 	if !called {
-		t.Error("expected inner handler to be called with ROPC-issued token")
+		t.Error("expected inner handler to be called with PKCE-issued token")
 	}
 	if w2.Code != http.StatusOK {
 		t.Errorf("status = %d, want 200", w2.Code)

@@ -37,26 +37,30 @@ validates the token lifecycle without any HTTP overhead.
 
 | Check | Notes |
 |-------|-------|
-| ROPC token issuance | Issues a JWT with the configured credentials |
+| ROPC token issuance (in-process) | Issues a JWT via `IssueROPC` helper — no HTTP surface |
 | Valid token passes `RequireBearer` | Inner handler reached |
 | Missing token rejected | `401` returned |
 | Expired token rejected | `401` returned |
+| Wrong-alg token rejected | `401` returned — validates the `alg=HS256` assertion |
 
 Skipped when `MCP_OAUTH_SIGNING_KEY` is not set (local dev mode).
 
 ### Section 3 — MCP server end-to-end (opt-in)
 
 Calls the **running** MCP server process over HTTP. Enabled by setting
-`MCP_SERVER_URL`. The ROPC token is issued in-process (same signing key) and
-replayed against the live server, validating that auth middleware and routing
-are wired correctly.
+`MCP_SERVER_URL`. Validates the full auth path including DCR, the real
+auth-code + PKCE flow (no HTTP password grant), and MCP endpoint auth.
 
 | Check | Notes |
 |-------|-------|
-| OAuth metadata endpoint | `/.well-known/oauth-authorization-server` returns JSON |
-| ROPC token from running server | `POST /oauth/token` returns JWT |
+| OAuth metadata endpoint | `GET /.well-known/oauth-authorization-server` returns JSON including `registration_endpoint` |
+| DCR stub | `POST /register` returns `201` with a `client_id` |
+| Password grant rejected | `POST /oauth/token` with `grant_type=password` must return `400 unsupported_grant_type` |
+| PKCE auth-code flow → JWT | `POST /oauth/authorize` → parse code from redirect → `POST /oauth/token` with verifier; JWT issued |
 | No token → 401 | `POST /mcp` without Bearer is rejected |
-| Valid token → not 401 | `POST /mcp` with Bearer reaches the MCP handler |
+| Valid token → not 401 | `POST /mcp` with PKCE-issued Bearer reaches the MCP handler |
+
+Checks 4–6 are skipped when `MCP_OAUTH_SIGNING_KEY` is not set.
 
 ---
 
@@ -72,6 +76,13 @@ The `/api/mcp/v1/*` endpoints are protected by two independent layers:
 The smoke test validates both. A `403` on Section 1 with a tampered cert
 confirms Layer 1 is active. A `401` when `MCP_APP_API_KEY` is wrong (or
 absent while `MCP_API_KEY` is set on the app) confirms Layer 2 is active.
+
+The MCP server's OAuth perimeter (Section 3) is separately hardened:
+- `redirect_uri` allowlist (loopback always allowed; HTTPS URIs via `MCP_OAUTH_ALLOWED_REDIRECTS`)
+- No HTTP password grant (removed; in-process `IssueROPC` used for CLI/test)
+- DCR stub so clients like claude.ai can register before first use
+- Per-IP rate limiting + failed-password lockout on all auth endpoints
+- Explicit `alg=HS256` assertion on every JWT verification
 
 ---
 
@@ -113,6 +124,8 @@ Both env vars must hold the same value. When `MCP_APP_API_KEY` is set here but
 | `MCP_OAUTH_USER` | `athlete` | OAuth username (must match server config) |
 | `MCP_OAUTH_PASSWORD` | `…` | OAuth password |
 | `MCP_OAUTH_SIGNING_KEY` | `…` | JWT signing key — any random 32+ byte string |
+| `MCP_OAUTH_TOKEN_TTL` | `1h` | Access-token lifetime (Go duration, default `1h`) |
+| `MCP_OAUTH_ALLOWED_REDIRECTS` | `https://claude.ai/api/mcp/auth_callback` | Comma-separated exact HTTPS redirect URIs. Loopback URIs (`127.0.0.1`, `localhost`, `::1`) are always allowed regardless of this setting. |
 
 ### MCP server end-to-end (opt-in)
 
@@ -144,6 +157,7 @@ MCP_APP_API_KEY=your-api-key \
 MCP_OAUTH_USER=athlete \
 MCP_OAUTH_PASSWORD=your-password \
 MCP_OAUTH_SIGNING_KEY=your-signing-key \
+MCP_OAUTH_ALLOWED_REDIRECTS=https://claude.ai/api/mcp/auth_callback \
 MCP_SERVER_URL=http://localhost:8091 \
   go run ./cmd/smoketest/
 ```
@@ -188,20 +202,23 @@ MCP_APP_BASE_URL=… MCP_APP_API_KEY=… /tmp/smoketest
 
   [OAUTH — in-process]
 
-  ✓  POST /oauth/token (ROPC)                          200    0ms  JWT issued
+  ✓  POST /oauth/token (ROPC — in-process)             200    0ms  JWT issued
   ✓  RequireBearer — valid token passes                200    0ms
   ✓  RequireBearer — missing token → 401               401    0ms
   ✓  RequireBearer — expired token → 401               401    0ms
+  ✓  RequireBearer — wrong alg → 401                   401    0ms
 
   [MCP SERVER]  http://localhost:8091
 
-  ✓  GET /.well-known/oauth-authorization-server       200    5ms
-  ✓  POST /oauth/token (ROPC → running server)         200    3ms  JWT issued
+  ✓  GET /.well-known/oauth-authorization-server       200    4ms
+  ✓  POST /register (DCR stub)                         201    2ms  client_id present
+  ✓  POST /oauth/token — password grant → 400          400    1ms
+  ✓  PKCE auth-code flow → JWT                         200    6ms  JWT issued
   ✓  POST /mcp — no token → 401                        401    2ms
-  ✓  POST /mcp — valid token → not 401                 200    8ms
+  ✓  POST /mcp — valid token → not 401                 415    8ms
 
 ────────────────────────────────────────────────────────────
-  18/18 checks passed
+  21/21 checks passed
 ────────────────────────────────────────────────────────────
 ```
 
@@ -217,6 +234,11 @@ MCP_APP_BASE_URL=… MCP_APP_API_KEY=… /tmp/smoketest
   ✗  GET /api/mcp/v1/profile          401   12ms  {"error":"invalid or missing API key"}
   ✗  GET /api/mcp/v1/zone-config      401    9ms  {"error":"invalid or missing API key"}
   -  GET /api/mcp/v1/workouts/{id}         skipped: list call failed
+```
+
+**What a blocked redirect URI looks like** (allowlist active — Section 3 check 4):
+```
+  ✗  PKCE auth-code flow → JWT             400    3ms  authorize: expected 302, got 400
 ```
 
 ---

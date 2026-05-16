@@ -1,14 +1,18 @@
 // smoketest validates connectivity across the full MCP server trust chain:
 //
-//  1. App connectivity  — AppClient (mTLS) → cycling-coach /api/mcp/v1/* endpoints
-//  2. OAuth in-process  — OAuthServer token issuance and Bearer validation
-//  3. MCP server e2e   — running MCP server with a ROPC-issued token (opt-in)
+//  1. App connectivity  — AppClient (mTLS + Bearer) → cycling-coach /api/mcp/v1/* endpoints
+//  2. OAuth in-process  — OAuthServer token issuance, Bearer validation, alg assertion
+//  3. MCP server e2e   — running MCP server (opt-in): DCR, password-grant negative,
+//     PKCE auth-code flow, no-token/valid-token MCP endpoint checks
 //
 // See cmd/smoketest/README.md for configuration and usage.
 package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -84,7 +88,6 @@ func (s *smokeTest) runAppSection() {
 		return
 	}
 
-	// Endpoints with no prerequisite
 	s.appGet(appClient, "/api/mcp/v1/profile")
 	s.appGet(appClient, "/api/mcp/v1/zone-config")
 	s.appGet(appClient, "/api/mcp/v1/block-context?block=current")
@@ -101,7 +104,6 @@ func (s *smokeTest) runAppSection() {
 		s.skipCheck("GET /api/mcp/v1/workouts/{id}", "no workouts in database")
 	}
 
-	// Notes and body metrics
 	s.appGet(appClient, "/api/mcp/v1/notes?limit=5")
 	s.appGet(appClient, "/api/mcp/v1/body-metrics?limit=5")
 
@@ -138,8 +140,7 @@ func (s *smokeTest) appGet(client *internal.AppClient, path string) []byte {
 		return nil
 	}
 
-	detail := fmt.Sprintf("%s", bodyHint(body))
-	s.record(true, label, http.StatusOK, detail, dur)
+	s.record(true, label, http.StatusOK, bodyHint(body), dur)
 	return body
 }
 
@@ -150,30 +151,33 @@ func (s *smokeTest) runOAuthSection() {
 
 	if s.cfg.OAuthSigningKey == "" {
 		fmt.Printf("      skipped — set MCP_OAUTH_SIGNING_KEY to enable\n")
-		s.skip += 4
+		s.skip += 5
 		return
 	}
 
 	oauthSrv := internal.NewOAuthServer(s.cfg)
 
-	// 1. Issue token via ROPC
+	// 1. Issue token via in-process ROPC helper (no HTTP surface).
 	tok, ok := s.oauthROPC(oauthSrv)
 	if !ok {
 		return
 	}
 
-	// 2. Verify token passes RequireBearer
+	// 2. Valid token passes RequireBearer.
 	s.oauthBearerCheck(oauthSrv, tok)
 
-	// 3. Verify missing token is rejected
+	// 3. Missing token rejected.
 	s.oauthBearerMissingCheck(oauthSrv)
 
-	// 4. Verify expired token is rejected
+	// 4. Expired token rejected.
 	s.oauthExpiredCheck(oauthSrv)
+
+	// 5. Wrong-alg token rejected (alg assertion hardening).
+	s.oauthWrongAlgCheck(oauthSrv)
 }
 
 func (s *smokeTest) oauthROPC(oauthSrv *internal.OAuthServer) (string, bool) {
-	label := "POST /oauth/token (ROPC)"
+	label := "POST /oauth/token (ROPC — in-process)"
 	start := time.Now()
 
 	tok, err := oauthSrv.IssueROPC(s.cfg.OAuthUser, s.cfg.OAuthPassword)
@@ -216,8 +220,7 @@ func (s *smokeTest) oauthBearerMissingCheck(oauthSrv *internal.OAuthServer) {
 	oauthSrv.RequireBearer(inner).ServeHTTP(rr, req)
 	dur := time.Since(start)
 
-	ok := rr.status == http.StatusUnauthorized
-	s.record(ok, label, rr.status, "", dur)
+	s.record(rr.status == http.StatusUnauthorized, label, rr.status, "", dur)
 }
 
 func (s *smokeTest) oauthExpiredCheck(oauthSrv *internal.OAuthServer) {
@@ -231,8 +234,21 @@ func (s *smokeTest) oauthExpiredCheck(oauthSrv *internal.OAuthServer) {
 	oauthSrv.RequireBearer(inner).ServeHTTP(rr, req)
 	dur := time.Since(start)
 
-	ok := rr.status == http.StatusUnauthorized
-	s.record(ok, label, rr.status, "", dur)
+	s.record(rr.status == http.StatusUnauthorized, label, rr.status, "", dur)
+}
+
+func (s *smokeTest) oauthWrongAlgCheck(oauthSrv *internal.OAuthServer) {
+	label := "RequireBearer — wrong alg → 401"
+	start := time.Now()
+	wrongAlgTok := internal.BuildWrongAlgJWT(oauthSrv)
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	req, _ := http.NewRequest(http.MethodPost, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+wrongAlgTok)
+	rr := &captureWriter{}
+	oauthSrv.RequireBearer(inner).ServeHTTP(rr, req)
+	dur := time.Since(start)
+
+	s.record(rr.status == http.StatusUnauthorized, label, rr.status, "", dur)
 }
 
 // ── Section 3: MCP server end-to-end ─────────────────────────────────────────
@@ -242,41 +258,157 @@ func (s *smokeTest) runMCPSection(mcpURL string) {
 
 	hc := &http.Client{Timeout: callTimeout}
 
-	// 1. OAuth metadata
+	// 1. OAuth metadata — must advertise registration_endpoint.
 	s.httpCheck(hc, "GET /.well-known/oauth-authorization-server",
 		"GET", mcpURL+"/.well-known/oauth-authorization-server", nil, "", http.StatusOK)
 
+	// 2. DCR stub — POST /register returns 201 with client_id.
+	s.dcrCheck(hc, mcpURL)
+
+	// 3. Negative: password grant must be rejected (hardening verification).
+	s.httpCheck(hc, "POST /oauth/token — password grant → 400",
+		"POST", mcpURL+"/oauth/token",
+		map[string]string{"Content-Type": "application/x-www-form-urlencoded"},
+		"grant_type=password&username=x&password=y",
+		http.StatusBadRequest)
+
 	if s.cfg.OAuthSigningKey == "" {
-		fmt.Printf("      (token checks skipped — MCP_OAUTH_SIGNING_KEY not set)\n")
+		fmt.Printf("      (PKCE + token checks skipped — MCP_OAUTH_SIGNING_KEY not set)\n")
 		s.skip += 3
 		return
 	}
 
-	// 2. ROPC token from the running server
-	label := "POST /oauth/token (ROPC → running server)"
-	tok, status, err := mcpROPC(hc, mcpURL, s.cfg.OAuthUser, s.cfg.OAuthPassword)
-	if err != nil || tok == "" {
-		msg := ""
-		if err != nil {
-			msg = err.Error()
-		} else {
-			msg = "no access_token in response"
-		}
-		s.record(false, label, status, msg, 0)
-	} else {
-		s.record(true, label, status, "JWT issued", 0)
-	}
+	// 4. PKCE auth-code flow → JWT (drives the real auth path, no HTTP password grant).
+	tok := s.pkceFlowCheck(hc, mcpURL)
 
-	// 3. No token → 401
+	// 5. No token → 401.
 	s.httpCheck(hc, "POST /mcp — no token → 401",
 		"POST", mcpURL+"/mcp", nil, "", http.StatusUnauthorized)
 
-	// 4. Valid token → not 401
+	// 6. Valid token → not 401.
 	if tok != "" {
 		s.httpCheckNot(hc, "POST /mcp — valid token → not 401",
 			"POST", mcpURL+"/mcp", map[string]string{"Authorization": "Bearer " + tok},
 			`{}`, http.StatusUnauthorized)
 	}
+}
+
+func (s *smokeTest) dcrCheck(hc *http.Client, mcpURL string) {
+	label := "POST /register (DCR stub)"
+	start := time.Now()
+	status, body, err := httpDo(hc, "POST", mcpURL+"/register",
+		map[string]string{"Content-Type": "application/json"},
+		`{"client_name":"cycling-coach-mcp-smoketest"}`)
+	dur := time.Since(start)
+	if err != nil {
+		s.record(false, label, 0, err.Error(), dur)
+		return
+	}
+	ok := status == http.StatusCreated && strings.Contains(body, "client_id")
+	detail := ""
+	if ok {
+		detail = "client_id present"
+	} else {
+		detail = truncate(body, 80)
+	}
+	s.record(ok, label, status, detail, dur)
+}
+
+// pkceFlowCheck drives the full auth-code + PKCE flow against the running server
+// and returns the issued token (empty string on failure).
+func (s *smokeTest) pkceFlowCheck(hc *http.Client, mcpURL string) string {
+	label := "PKCE auth-code flow → JWT"
+	start := time.Now()
+
+	tok, status, err := mcpPKCEFlow(hc, mcpURL, s.cfg.OAuthPassword)
+	dur := time.Since(start)
+	if err != nil {
+		s.record(false, label, status, err.Error(), dur)
+		return ""
+	}
+	if tok == "" {
+		s.record(false, label, status, "no access_token in response", dur)
+		return ""
+	}
+	s.record(true, label, status, "JWT issued", dur)
+	return tok
+}
+
+// mcpPKCEFlow drives POST /oauth/authorize → parse code → POST /oauth/token.
+// Uses a loopback redirect URI so no callback listener is needed.
+func mcpPKCEFlow(hc *http.Client, mcpURL, password string) (string, int, error) {
+	verifier, challenge := smoketestPKCE()
+	redirectURI := "http://localhost:9999/callback" // loopback always allowed; we parse the redirect without listening
+
+	// POST /oauth/authorize — must not follow the redirect.
+	noRedirect := &http.Client{
+		Timeout: callTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	form := url.Values{
+		"redirect_uri":   {redirectURI},
+		"state":          {"smoke"},
+		"code_challenge": {challenge},
+		"password":       {password},
+	}
+	authReq, err := http.NewRequest(http.MethodPost, mcpURL+"/oauth/authorize",
+		strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", 0, fmt.Errorf("build authorize request: %w", err)
+	}
+	authReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	authResp, err := noRedirect.Do(authReq)
+	if err != nil {
+		return "", 0, fmt.Errorf("authorize POST: %w", err)
+	}
+	authResp.Body.Close()
+	if authResp.StatusCode != http.StatusFound {
+		return "", authResp.StatusCode, fmt.Errorf("authorize: expected 302, got %d", authResp.StatusCode)
+	}
+
+	loc, err := url.Parse(authResp.Header.Get("Location"))
+	if err != nil {
+		return "", authResp.StatusCode, fmt.Errorf("parse redirect location: %w", err)
+	}
+	code := loc.Query().Get("code")
+	if code == "" {
+		return "", authResp.StatusCode, fmt.Errorf("no code in redirect location")
+	}
+
+	// POST /oauth/token — exchange code + verifier.
+	tokenForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"code_verifier": {verifier},
+		"redirect_uri":  {redirectURI},
+	}
+	tokenReq, err := http.NewRequest(http.MethodPost, mcpURL+"/oauth/token",
+		strings.NewReader(tokenForm.Encode()))
+	if err != nil {
+		return "", 0, fmt.Errorf("build token request: %w", err)
+	}
+	tokenReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokenResp, err := hc.Do(tokenReq)
+	if err != nil {
+		return "", 0, fmt.Errorf("token exchange: %w", err)
+	}
+	defer tokenResp.Body.Close()
+	var body map[string]any
+	json.NewDecoder(tokenResp.Body).Decode(&body)
+	tok, _ := body["access_token"].(string)
+	return tok, tokenResp.StatusCode, nil
+}
+
+// smoketestPKCE generates a random PKCE verifier + S256 challenge.
+func smoketestPKCE() (verifier, challenge string) {
+	b := make([]byte, 32)
+	rand.Read(b) //nolint:errcheck
+	verifier = base64.RawURLEncoding.EncodeToString(b)
+	h := sha256.Sum256([]byte(verifier))
+	challenge = base64.RawURLEncoding.EncodeToString(h[:])
+	return
 }
 
 // ── Recording helpers ─────────────────────────────────────────────────────────
@@ -368,29 +500,6 @@ func httpDo(hc *http.Client, method, rawURL string, headers map[string]string, b
 	return resp.StatusCode, string(b), nil
 }
 
-func mcpROPC(hc *http.Client, mcpURL, user, password string) (string, int, error) {
-	form := url.Values{
-		"grant_type": {"password"},
-		"username":   {user},
-		"password":   {password},
-	}
-	req, err := http.NewRequest(http.MethodPost, mcpURL+"/oauth/token",
-		strings.NewReader(form.Encode()))
-	if err != nil {
-		return "", 0, err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := hc.Do(req)
-	if err != nil {
-		return "", 0, err
-	}
-	defer resp.Body.Close()
-	var body map[string]any
-	json.NewDecoder(resp.Body).Decode(&body)
-	tok, _ := body["access_token"].(string)
-	return tok, resp.StatusCode, nil
-}
-
 // captureWriter records the status code written by an http.Handler under test.
 type captureWriter struct {
 	status int
@@ -409,7 +518,6 @@ func (c *captureWriter) WriteHeader(code int)         { c.status = code }
 // ── JSON / formatting helpers ─────────────────────────────────────────────────
 
 // firstID extracts the id field from the first element of the named array in JSON.
-// Used to chain list → detail calls without hard-coding IDs.
 func firstID(body []byte, arrayKey string) string {
 	if body == nil {
 		return ""
@@ -436,7 +544,6 @@ func bodyHint(body []byte) string {
 	if len(body) == 0 {
 		return "(empty)"
 	}
-	// Try to count items in an array or a known list field.
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(body, &envelope); err == nil {
 		for _, key := range []string{"items", "data"} {
@@ -448,7 +555,6 @@ func bodyHint(body []byte) string {
 			}
 		}
 	}
-	// Fallback: show first 80 chars.
 	preview := strings.ReplaceAll(string(body), "\n", " ")
 	return truncate(preview, 80)
 }

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
+	"time"
 )
 
 // Config holds all runtime configuration loaded from environment variables.
@@ -14,10 +16,12 @@ type Config struct {
 	AppClientCert        string
 	AppClientKey         string
 	AppAPIKey            string
-	OAuthUser            string
-	OAuthPassword        string
-	OAuthSigningKey      string
-	DefaultWindowDays    int
+	OAuthUser             string
+	OAuthPassword         string
+	OAuthSigningKey       string
+	OAuthTokenTTL         time.Duration
+	OAuthAllowedRedirects []string
+	DefaultWindowDays     int
 	MaxRows              int
 	BlockContextMaxChars int
 }
@@ -32,10 +36,12 @@ func LoadConfig() (*Config, error) {
 		AppClientCert:        getEnv("MCP_APP_CLIENT_CERT", ""),
 		AppClientKey:         getEnv("MCP_APP_CLIENT_KEY", ""),
 		AppAPIKey:            getEnv("MCP_APP_API_KEY", ""),
-		OAuthUser:            getEnv("MCP_OAUTH_USER", ""),
-		OAuthPassword:        getEnv("MCP_OAUTH_PASSWORD", ""),
-		OAuthSigningKey:      getEnv("MCP_OAUTH_SIGNING_KEY", ""),
-		DefaultWindowDays:    getEnvInt("MCP_DEFAULT_WINDOW_DAYS", 28),
+		OAuthUser:             getEnv("MCP_OAUTH_USER", ""),
+		OAuthPassword:         getEnv("MCP_OAUTH_PASSWORD", ""),
+		OAuthSigningKey:       getEnv("MCP_OAUTH_SIGNING_KEY", ""),
+		OAuthTokenTTL:         getEnvDuration("MCP_OAUTH_TOKEN_TTL", time.Hour),
+		OAuthAllowedRedirects: getEnvCSV("MCP_OAUTH_ALLOWED_REDIRECTS"),
+		DefaultWindowDays:     getEnvInt("MCP_DEFAULT_WINDOW_DAYS", 28),
 		MaxRows:              getEnvInt("MCP_MAX_ROWS", 200),
 		BlockContextMaxChars: getEnvInt("MCP_BLOCK_CONTEXT_MAX_CHARS", 60_000),
 	}
@@ -59,4 +65,27 @@ func getEnvInt(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func getEnvDuration(key string, fallback time.Duration) time.Duration {
+	if v := os.Getenv(key); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+	}
+	return fallback
+}
+
+func getEnvCSV(key string) []string {
+	v := os.Getenv(key)
+	if v == "" {
+		return nil
+	}
+	var out []string
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

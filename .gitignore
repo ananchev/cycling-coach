@@ -1,7 +1,6 @@
 # Binaries
 cycling-coach
-server
-*.exe
+smoketest
 
 # Environment
 .env
@@ -26,3 +25,7 @@ vendor/
 
 # Python
 __pycache__/
+
+# Helper files
+run*.sh
+

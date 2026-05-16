@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -16,24 +17,23 @@ import (
 	"time"
 )
 
-const (
-	accessTokenTTL = time.Hour
-	authCodeTTL    = 5 * time.Minute
-)
+const authCodeTTL = 5 * time.Minute
 
 // OAuthServer is a minimal embedded OAuth 2.1 authorization server.
 //
 // Supported flows:
 //   - Authorization Code + PKCE (S256) — for claude.ai and remote MCP clients.
-//   - Resource Owner Password Credentials — for CLI / smoke-test use.
 //
 // When OAuthSigningKey is empty, RequireBearer passes all requests through
 // without validation (local-dev passthrough).
 type OAuthServer struct {
-	publicURL  string
-	username   string
-	password   string
-	signingKey []byte
+	publicURL        string
+	username         string
+	password         string
+	signingKey       []byte
+	tokenTTL         time.Duration
+	allowedRedirects []string
+	limiter          *ipLimiter
 
 	mu    sync.Mutex
 	codes map[string]*pendingCode
@@ -48,11 +48,14 @@ type pendingCode struct {
 // NewOAuthServer creates an OAuthServer from cfg.
 func NewOAuthServer(cfg *Config) *OAuthServer {
 	return &OAuthServer{
-		publicURL:  strings.TrimRight(cfg.PublicURL, "/"),
-		username:   cfg.OAuthUser,
-		password:   cfg.OAuthPassword,
-		signingKey: []byte(cfg.OAuthSigningKey),
-		codes:      make(map[string]*pendingCode),
+		publicURL:        strings.TrimRight(cfg.PublicURL, "/"),
+		username:         cfg.OAuthUser,
+		password:         cfg.OAuthPassword,
+		signingKey:       []byte(cfg.OAuthSigningKey),
+		tokenTTL:         cfg.OAuthTokenTTL,
+		allowedRedirects: cfg.OAuthAllowedRedirects,
+		limiter:          newIPLimiter(20, time.Minute, 5, 15*time.Minute),
+		codes:            make(map[string]*pendingCode),
 	}
 }
 
@@ -62,13 +65,37 @@ func NewOAuthServer(cfg *Config) *OAuthServer {
 func (o *OAuthServer) Metadata(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
-		"issuer":                                 o.publicURL,
-		"authorization_endpoint":                 o.publicURL + "/oauth/authorize",
-		"token_endpoint":                         o.publicURL + "/oauth/token",
-		"response_types_supported":               []string{"code"},
-		"grant_types_supported":                  []string{"authorization_code"},
-		"code_challenge_methods_supported":        []string{"S256"},
-		"token_endpoint_auth_methods_supported":   []string{"none"},
+		"issuer":                                o.publicURL,
+		"authorization_endpoint":                o.publicURL + "/oauth/authorize",
+		"token_endpoint":                        o.publicURL + "/oauth/token",
+		"registration_endpoint":                 o.publicURL + "/register",
+		"response_types_supported":              []string{"code"},
+		"grant_types_supported":                 []string{"authorization_code"},
+		"code_challenge_methods_supported":      []string{"S256"},
+		"token_endpoint_auth_methods_supported": []string{"none"},
+	})
+}
+
+// ── Dynamic Client Registration (RFC 7591 stub) ──────────────────────────────
+
+// Register handles POST /register — returns a fixed client_id.
+// This minimal stub satisfies RFC 7591 so clients like claude.ai that perform
+// Dynamic Client Registration can complete their handshake. No client registry
+// is maintained; client_id is not validated on subsequent token requests.
+func (o *OAuthServer) Register(w http.ResponseWriter, r *http.Request) {
+	if !o.limiter.allow(clientIP(r)) {
+		oauthError(w, "too_many_requests", "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+	io.Copy(io.Discard, r.Body) //nolint:errcheck
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+		"client_id":                  "cycling-coach-mcp-client",
+		"client_id_issued_at":        time.Now().Unix(),
+		"token_endpoint_auth_method": "none",
+		"grant_types":                []string{"authorization_code"},
+		"response_types":             []string{"code"},
 	})
 }
 
@@ -111,8 +138,13 @@ type authFormData struct {
 	Error         string
 }
 
-// AuthorizeForm handles GET /oauth/authorize — renders the password form.
+// AuthorizeForm handles GET /oauth/authorize — validates params and renders the
+// password consent form.
 func (o *OAuthServer) AuthorizeForm(w http.ResponseWriter, r *http.Request) {
+	if !o.limiter.allow(clientIP(r)) {
+		oauthError(w, "too_many_requests", "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
 	q := r.URL.Query()
 	if q.Get("response_type") != "code" {
 		oauthError(w, "unsupported_response_type", "only response_type=code is supported", http.StatusBadRequest)
@@ -122,13 +154,18 @@ func (o *OAuthServer) AuthorizeForm(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, "invalid_request", "code_challenge_method must be S256", http.StatusBadRequest)
 		return
 	}
-	if q.Get("redirect_uri") == "" || q.Get("code_challenge") == "" {
+	redirectURI := q.Get("redirect_uri")
+	if redirectURI == "" || q.Get("code_challenge") == "" {
 		oauthError(w, "invalid_request", "redirect_uri and code_challenge are required", http.StatusBadRequest)
+		return
+	}
+	if !isAllowedRedirectURI(redirectURI, o.allowedRedirects) {
+		oauthError(w, "invalid_request", "redirect_uri not allowed", http.StatusBadRequest)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	authFormTmpl.Execute(w, authFormData{ //nolint:errcheck
-		RedirectURI:   q.Get("redirect_uri"),
+		RedirectURI:   redirectURI,
 		State:         q.Get("state"),
 		CodeChallenge: q.Get("code_challenge"),
 	})
@@ -137,6 +174,11 @@ func (o *OAuthServer) AuthorizeForm(w http.ResponseWriter, r *http.Request) {
 // AuthorizeSubmit handles POST /oauth/authorize — validates the password,
 // issues an authorization code, and redirects to redirect_uri.
 func (o *OAuthServer) AuthorizeSubmit(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if !o.limiter.allow(ip) {
+		oauthError(w, "too_many_requests", "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -146,12 +188,18 @@ func (o *OAuthServer) AuthorizeSubmit(w http.ResponseWriter, r *http.Request) {
 		State:         r.FormValue("state"),
 		CodeChallenge: r.FormValue("code_challenge"),
 	}
+	if !isAllowedRedirectURI(data.RedirectURI, o.allowedRedirects) {
+		oauthError(w, "invalid_request", "redirect_uri not allowed", http.StatusBadRequest)
+		return
+	}
 	if r.FormValue("password") != o.password {
+		o.limiter.failure(ip)
 		data.Error = "Incorrect password."
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		authFormTmpl.Execute(w, data) //nolint:errcheck
 		return
 	}
+	o.limiter.success(ip)
 	code, err := randomToken(32)
 	if err != nil {
 		http.Error(w, "server error", http.StatusInternalServerError)
@@ -182,9 +230,14 @@ func (o *OAuthServer) AuthorizeSubmit(w http.ResponseWriter, r *http.Request) {
 // ── Token endpoint ───────────────────────────────────────────────────────────
 
 // Token handles POST /oauth/token.
-// grant_type=authorization_code: validates code + PKCE verifier, issues JWT.
-// grant_type=password:           validates username + password, issues JWT.
+// Only grant_type=authorization_code is supported. The password grant has been
+// removed to eliminate the HTTP brute-force surface; tokens for CLI/test use
+// are obtained via the in-process IssueROPC helper instead.
 func (o *OAuthServer) Token(w http.ResponseWriter, r *http.Request) {
+	if !o.limiter.allow(clientIP(r)) {
+		oauthError(w, "too_many_requests", "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
 	if err := r.ParseForm(); err != nil {
 		oauthError(w, "invalid_request", "cannot parse form", http.StatusBadRequest)
 		return
@@ -192,10 +245,8 @@ func (o *OAuthServer) Token(w http.ResponseWriter, r *http.Request) {
 	switch r.FormValue("grant_type") {
 	case "authorization_code":
 		o.tokenAuthCode(w, r)
-	case "password":
-		o.tokenPassword(w, r)
 	default:
-		oauthError(w, "unsupported_grant_type", "supported: authorization_code, password", http.StatusBadRequest)
+		oauthError(w, "unsupported_grant_type", "supported: authorization_code", http.StatusBadRequest)
 	}
 }
 
@@ -232,20 +283,7 @@ func (o *OAuthServer) tokenAuthCode(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, "server_error", "token generation failed", http.StatusInternalServerError)
 		return
 	}
-	writeToken(w, tok)
-}
-
-func (o *OAuthServer) tokenPassword(w http.ResponseWriter, r *http.Request) {
-	if r.FormValue("username") != o.username || r.FormValue("password") != o.password {
-		oauthError(w, "invalid_grant", "invalid username or password", http.StatusUnauthorized)
-		return
-	}
-	tok, err := o.issueJWT("athlete")
-	if err != nil {
-		oauthError(w, "server_error", "token generation failed", http.StatusInternalServerError)
-		return
-	}
-	writeToken(w, tok)
+	writeToken(w, tok, o.tokenTTL)
 }
 
 // ── RequireBearer middleware ─────────────────────────────────────────────────
@@ -284,7 +322,7 @@ func (o *OAuthServer) issueJWT(subject string) (string, error) {
 		"sub": subject,
 		"iss": o.publicURL,
 		"iat": now.Unix(),
-		"exp": now.Add(accessTokenTTL).Unix(),
+		"exp": now.Add(o.tokenTTL).Unix(),
 	})
 	if err != nil {
 		return "", fmt.Errorf("marshal claims: %w", err)
@@ -302,6 +340,19 @@ func (o *OAuthServer) verifyJWT(token string) error {
 	if len(parts) != 3 {
 		return fmt.Errorf("malformed token")
 	}
+	// Validate algorithm before touching the signature (alg confusion defence).
+	hdrJSON, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return fmt.Errorf("malformed header: %w", err)
+	}
+	var hdrClaims map[string]any
+	if err := json.Unmarshal(hdrJSON, &hdrClaims); err != nil {
+		return fmt.Errorf("malformed header: %w", err)
+	}
+	if alg, _ := hdrClaims["alg"].(string); alg != "HS256" {
+		return fmt.Errorf("unexpected alg %q, want HS256", alg)
+	}
+	// Verify HMAC-SHA256 signature.
 	unsigned := parts[0] + "." + parts[1]
 	mac := hmac.New(sha256.New, o.signingKey)
 	mac.Write([]byte(unsigned))
@@ -309,6 +360,7 @@ func (o *OAuthServer) verifyJWT(token string) error {
 	if !hmac.Equal([]byte(parts[2]), []byte(expectedSig)) {
 		return fmt.Errorf("invalid signature")
 	}
+	// Verify expiry.
 	payloadJSON, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
 		return fmt.Errorf("malformed payload: %w", err)
@@ -326,8 +378,8 @@ func (o *OAuthServer) verifyJWT(token string) error {
 
 // ── Helpers for external callers (smoke test) ────────────────────────────────
 
-// IssueROPC validates username+password and returns a signed JWT.
-// Used by the smoke test binary to obtain a token without an HTTP round-trip.
+// IssueROPC validates username+password and returns a signed JWT without any
+// HTTP round-trip. Used by the smoke test binary (Section 2, in-process).
 func (o *OAuthServer) IssueROPC(username, password string) (string, error) {
 	if username != o.username || password != o.password {
 		return "", fmt.Errorf("invalid credentials")
@@ -336,7 +388,7 @@ func (o *OAuthServer) IssueROPC(username, password string) (string, error) {
 }
 
 // BuildExpiredJWT returns a structurally valid JWT signed with o's key but with
-// an exp claim set one hour in the past. Used by the smoke test to verify that
+// an exp claim one hour in the past. Used by the smoke test to verify that
 // RequireBearer correctly rejects expired tokens.
 func BuildExpiredJWT(o *OAuthServer) string {
 	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
@@ -354,9 +406,42 @@ func BuildExpiredJWT(o *OAuthServer) string {
 	return unsigned + "." + sig
 }
 
+// BuildWrongAlgJWT returns a JWT with alg=none in the header (empty signature).
+// Used by the smoke test to verify the algorithm assertion in RequireBearer.
+func BuildWrongAlgJWT(o *OAuthServer) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	payload, _ := json.Marshal(map[string]any{
+		"sub": "athlete",
+		"iss": o.publicURL,
+		"iat": time.Now().Unix(),
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	claims := base64.RawURLEncoding.EncodeToString(payload)
+	return hdr + "." + claims + "." // empty signature
+}
+
 // ── Package-level helpers ────────────────────────────────────────────────────
 
-// verifyS256 checks that SHA256(verifier) == base64url_decode(challenge).
+// isAllowedRedirectURI returns true when uri is in the configured allowlist
+// or is any loopback URI (RFC 8252 §7.3: 127.0.0.1, localhost, ::1, any port).
+func isAllowedRedirectURI(uri string, allowed []string) bool {
+	for _, a := range allowed {
+		if uri == a {
+			return true
+		}
+	}
+	u, err := url.Parse(uri)
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	switch u.Hostname() { // strips port and [] from IPv6
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	}
+	return false
+}
+
+// verifyS256 checks that SHA256(verifier) == base64url(challenge).
 func verifyS256(verifier, challenge string) bool {
 	h := sha256.Sum256([]byte(verifier))
 	return base64.RawURLEncoding.EncodeToString(h[:]) == challenge
@@ -370,12 +455,12 @@ func randomToken(n int) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-func writeToken(w http.ResponseWriter, tok string) {
+func writeToken(w http.ResponseWriter, tok string, ttl time.Duration) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
 		"access_token": tok,
 		"token_type":   "Bearer",
-		"expires_in":   int(accessTokenTTL.Seconds()),
+		"expires_in":   int(ttl.Seconds()),
 	})
 }
 
