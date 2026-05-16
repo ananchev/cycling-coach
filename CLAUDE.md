@@ -323,7 +323,7 @@ These are admin display helpers only; they do not change the Claude prompt forma
 
 ## Current MCP Integration
 
-Two parts, both fully implemented: the app-side `/api/mcp/v1/*` API, and the MCP server's 10 tools + 4 prompts. Remaining MCP work is deployment/docs only (WP8/WP9).
+Both parts fully implemented (WP0–WP9): the app-side `/api/mcp/v1/*` API, and the MCP server's 10 tools + 4 prompts + hardened OAuth + RFC 9728 discovery + deployment. The only open item is operator-side and cannot be automated — the live claude.ai connect, documented in `mcp-server/DEPLOYMENT.md` → "Manual step".
 
 ### App side — implemented
 
@@ -341,7 +341,8 @@ Two parts, both fully implemented: the app-side `/api/mcp/v1/*` API, and the MCP
 - **WP6 complete**: the 10 tool handlers live in `mcp-server/internal/tools.go` (registered via `addTool` in `server.go`); each builds the app path + query from typed input and proxies through `AppClient.Get`. `get_workout` resolves `wahoo_id`→internal id via the list endpoint; `get_workout`/`get_report` enforce exactly-one-form input. No reshaping — the frozen contract owns the JSON shapes. Coverage in `mcp-server/internal/tools_test.go`
 - **WP7 complete**: the 4 prompt handlers live in `mcp-server/internal/prompts.go` (registered in `server.go`). Each returns one `Role:"user"` message that frames the task from its arguments and instructs the model to call its WP6 grounding tools first. Prompt rendering performs no app calls — stays thin/stateless, can't fail on app downtime. Coverage in `mcp-server/internal/prompts_test.go`
 - **WP8 complete**: `Dockerfile` + compose `mcp-server` service; RFC 9728 protected-resource metadata (`GET /.well-known/oauth-protected-resource`) and the `WWW-Authenticate: …, resource_metadata="…"` pointer on 401 in `RequireBearer` — the MCP-spec-mandated discovery chain claude.ai follows (closed the §5.3 connectivity blocker). Operator/connector guide in `mcp-server/DEPLOYMENT.md`; smoke test §3 gained a protected-resource check (22 total). `aud`/`resource` + refresh tokens remain intentionally out (locked §5.3.6/§5.3.4)
-- **WP9 pending**: final docs reconciliation
+- **WP9 complete**: all docs reconciled to the shipped code (spec marked implemented; root + `mcp-server` README/ARCHITECTURE aligned; the manual claude.ai live-connect step documented in `mcp-server/DEPLOYMENT.md`)
+- **Manual, not automatable**: the live claude.ai connect — deploy behind `mcp.<domain>`, set `MCP_OAUTH_ALLOWED_REDIRECTS=https://claude.ai/api/mcp/auth_callback` and `MCP_PUBLIC_URL` to the public origin, run the smoke test against it, then add the custom connector. Watch-item: if a Claude client rejects the connector for advertising no `refresh_token` grant, revisit §5.3.4. Full procedure: `mcp-server/DEPLOYMENT.md` → "Manual step"
 - authoritative work-package tracker: `MCP_SERVER_SPEC.md` §13; architecture summary: `mcp-server/ARCHITECTURE.md`
 - when changing the contract, both `mcp-server/contract/api.md` and the app-side handlers in `internal/web/mcp.go` must move together, and the `/api/mcp/v1/` version prefix must bump on any breaking change
 

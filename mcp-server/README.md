@@ -11,9 +11,10 @@ It's the **conversation loop** half of cycling-coach (the app README explains
 the other half). Reachable from anywhere over the internet; secured with
 OAuth 2.1.
 
-> **Status:** OAuth and transport are production-ready (WP5). Tool and prompt
-> handlers are stubs pending WP6/WP7 — schemas are final, responses are
-> placeholders for now. See [`ARCHITECTURE.md`](ARCHITECTURE.md) §6.
+> **Status:** Fully implemented (WP0–WP9) — 10 real tools, 4 prompts, hardened
+> OAuth 2.1, RFC 9728 discovery. The only remaining action is the one-time
+> operator-side claude.ai connect; see [`DEPLOYMENT.md`](DEPLOYMENT.md) →
+> "Manual step". Internals: [`ARCHITECTURE.md`](ARCHITECTURE.md) §6.
 
 ---
 
@@ -178,8 +179,11 @@ Point a custom connector at `MCP_PUBLIC_URL`; Claude registers via DCR,
 discovers the authorization server, and runs the PKCE consent flow. The exact
 hosted callback (`https://claude.ai/api/mcp/auth_callback`) must be in
 `MCP_OAUTH_ALLOWED_REDIRECTS`; Claude Code uses an auto-allowed loopback.
-Full step-by-step, discovery sequence, and troubleshooting:
-**[`DEPLOYMENT.md`](DEPLOYMENT.md)**.
+
+This is a **one-time manual operator step** (a real claude.ai account + a
+public origin are required, so it cannot be automated or tested in code). The
+exact procedure, discovery sequence, and troubleshooting are in
+**[`DEPLOYMENT.md`](DEPLOYMENT.md)** → "Manual step".
 
 ---
 

@@ -4,7 +4,36 @@ How to deploy the cycling-coach MCP server and connect it as a **custom
 connector** in Claude (claude.ai, Claude Desktop, Claude Code).
 
 For capabilities/config see [`README.md`](README.md); for internals see
-[`ARCHITECTURE.md`](ARCHITECTURE.md). This document is the WP8 deliverable.
+[`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+---
+
+## Manual step
+
+Everything in the MCP server is built, tested, and reconciled in code. **One
+action remains that only a human operator can perform** — the live claude.ai
+connect. It needs a real claude.ai account and a publicly reachable origin, so
+it is intentionally not a code deliverable and not covered by the test suite.
+
+Do this once, in order:
+
+1. **Deploy behind `mcp.<domain>`** — a dedicated public HTTPS origin, exempt
+   from the cycling-coach app's Cloudflare mTLS policy (see §2).
+2. **Set `MCP_OAUTH_ALLOWED_REDIRECTS=https://claude.ai/api/mcp/auth_callback`**
+   (the exact hosted callback; loopback for Claude Code is auto-allowed).
+3. **Set `MCP_PUBLIC_URL` to the public origin** (e.g. `https://mcp.<domain>`) —
+   it is the OAuth issuer and the RFC 9728 `resource` identifier; a wrong value
+   breaks discovery.
+4. **Run the smoke test against the deployed origin** (`MCP_SERVER_URL=https://mcp.<domain>`)
+   and confirm all 22 checks pass (see §5).
+5. **Add the custom connector in Claude** pointing at `MCP_PUBLIC_URL` (see §4).
+
+**Watch-item:** this server issues no refresh tokens (locked decision §5.3.4).
+If a future Claude client rejects the connector for advertising no
+`refresh_token` grant, that is the documented item to revisit — re-opening it
+requires a design review.
+
+The rest of this document is the detailed reference for each step above.
 
 ---
 

@@ -431,12 +431,15 @@ The MCP server is a thin stateless proxy: it accepts MCP tool calls, translates 
 into HTTP GET requests against the app's `/api/mcp/v1/*` endpoints, shapes the JSON
 for LLM consumption, and streams results back.
 
-**Implementation status:** OAuth hardening complete (WP5). Tool and prompt handlers
-are stubs (WP6/WP7 pending).
+**Implementation status:** fully implemented (WP0–WP9). The 10 tools and 4
+prompts are real; OAuth is hardened; RFC 9728 discovery is in place for
+claude.ai. The only outstanding item is operator-side and cannot be automated —
+the live claude.ai connect (see `mcp-server/DEPLOYMENT.md` → "Manual step").
 
 Key docs:
 - [`mcp-server/README.md`](mcp-server/README.md) — MCP server capabilities, config, deployment
 - [`mcp-server/ARCHITECTURE.md`](mcp-server/ARCHITECTURE.md) — MCP server internals: topology, thin-proxy design, security model
+- [`mcp-server/DEPLOYMENT.md`](mcp-server/DEPLOYMENT.md) — deploy + connect to Claude (reverse proxy, discovery, the manual live-connect step)
 - [`docs/mcp-api.md`](docs/mcp-api.md) — `/api/mcp/v1/*` endpoint reference
 - [`mcp-server/contract/api.md`](mcp-server/contract/api.md) — frozen integration contract with full shapes
 

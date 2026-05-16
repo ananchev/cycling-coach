@@ -108,18 +108,20 @@ directory is excluded from that check so local cert fixtures don't trip it.
 
 ## 6. Implementation status
 
+All work packages are complete. The MCP server is fully implemented.
+
 | Work package | Scope | Status |
 |--------------|-------|--------|
 | WP0–WP4 | Module scaffold, mTLS AppClient, OAuth, test client | Done |
-| WP5 | OAuth hardening (PKCE-only, DCR, allowlist, rate limit, alg assertion, configurable TTL) | **Done** |
-| WP6 | Replace 10 tool stubs with real `AppClient.Get` calls | Pending |
-| WP7 | Replace 4 prompt stubs with real grounding logic | Pending |
-| WP8 | Deployment (Dockerfile, compose, reverse proxy, RFC 9728 discovery, connector guide) | **Done** |
-| WP9 | Docs reconciliation | Pending |
+| WP5 | OAuth hardening (PKCE-only, DCR, allowlist, rate limit, alg assertion, configurable TTL) | Done |
+| WP6 | 10 tools proxy real `AppClient.Get` calls (`internal/tools.go`) | Done |
+| WP7 | 4 prompt templates with grounding-tool references (`internal/prompts.go`) | Done |
+| WP8 | Deployment (Dockerfile, compose, reverse proxy, RFC 9728 discovery, connector guide) | Done |
+| WP9 | Docs reconciliation | Done |
 
-Tool and prompt handlers currently return placeholder errors. The schemas and
-input types are final. See [`../MCP_SERVER_SPEC.md`](../MCP_SERVER_SPEC.md) §13
-for the authoritative tracker.
+The only remaining action is operator-side and cannot be automated: the live
+claude.ai connect. See [`DEPLOYMENT.md`](DEPLOYMENT.md) → "Manual step".
+[`../MCP_SERVER_SPEC.md`](../MCP_SERVER_SPEC.md) §13 is the authoritative tracker.
 
 ---
 

@@ -1,9 +1,11 @@
 # MCP Server — Design Specification
 
-> **Status:** Implementation in progress.
-> WP0–WP8 complete; WP9 pending (see §13).
-> Per the repo ground rule: the code wins. This document is reconciled after
-> each work package ships. Do not cite sections marked WP9+ as implemented.
+> **Status:** Implemented. WP0–WP9 complete (see §13).
+> Per the repo ground rule: the code wins — this document now reflects the
+> shipped implementation. The one remaining action is operator-side and cannot
+> be automated: the live claude.ai connect (see `mcp-server/DEPLOYMENT.md` →
+> "Manual step"). Open watch-item: revisit refresh tokens only if a Claude
+> client rejects the connector for advertising no `refresh_token` grant (§5.3.4).
 
 ---
 
@@ -398,10 +400,12 @@ Output: full detail — aggregates, power/HR zone %s, cadence bands, formatted
 zone timelines, linked notes.
 App endpoint: `GET /api/mcp/v1/workouts/{id}`.
 
-**`get_workout_timeseries`** *(WP6 — not yet implemented in app or MCP server)*
+**`get_workout_timeseries`** — **OUT OF SCOPE / NOT IMPLEMENTED** (see §14).
+Deliberately excluded from the locked 10-tool catalog; neither the tool nor its
+app endpoint exists. Documented here only as a future-design sketch.
 Input: `{ id? | wahoo_id?, bucket_seconds? (default 60, min 10), fields? }`.
 Output: downsampled series capped at 500 points, summary stats per field.
-App endpoint: `GET /api/mcp/v1/workouts/{id}/timeseries` *(to be added)*.
+App endpoint: `GET /api/mcp/v1/workouts/{id}/timeseries` *(would need to be added)*.
 Never return raw per-second data; always bucket/downsample.
 
 **`list_notes`**
@@ -592,7 +596,12 @@ remain protected at the Go level.
 | WP6 | Tool implementations: all 10 tools proxy real `AppClient.Get` calls (`internal/tools.go`); `tools_test.go` covers path/query/shape + `MapAppError` | **Done** |
 | WP7 | Prompt templates: 4 prompts in `internal/prompts.go`, each returns a user message referencing its WP6 grounding tools; `prompts_test.go` covers content/role/defaults | **Done** |
 | WP8 | Deployment: `mcp-server/Dockerfile`, compose `mcp-server` service, RFC 9728 protected-resource metadata + `WWW-Authenticate` discovery pointer (claude.ai AS-discovery blocker), `DEPLOYMENT.md` (reverse proxy + connector guide), smoke test §3 protected-resource check | **Done** |
-| WP9 | Docs reconciliation: update `CLAUDE.md`, `README.md`, mark this spec implemented | **Pending** |
+| WP9 | Docs reconciliation: spec marked implemented; `CLAUDE.md`, root + `mcp-server` `README.md`/`ARCHITECTURE.md` aligned; the manual claude.ai live-connect step documented in `DEPLOYMENT.md` | **Done** |
+
+All work packages are complete. The remaining live claude.ai connect is an
+operator action documented in `mcp-server/DEPLOYMENT.md` → "Manual step"; it is
+intentionally not a code deliverable (it requires a real claude.ai account and
+a publicly reachable origin).
 
 ### Critical Path
 
