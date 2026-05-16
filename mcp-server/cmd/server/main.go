@@ -22,10 +22,8 @@ func main() {
 		slog.Error("app client init failed", "err", err)
 		os.Exit(1)
 	}
-	// WP6: appClient passed to tool handlers via server options or closure.
-	_ = appClient
 
-	mcpSrv := internal.NewServer(cfg)
+	mcpSrv := internal.NewServer(cfg, appClient)
 	oauthSrv := internal.NewOAuthServer(cfg)
 
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {

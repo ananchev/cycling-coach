@@ -1,9 +1,9 @@
 # MCP Server — Design Specification
 
 > **Status:** Implementation in progress.
-> WP0–WP4 complete; WP5–WP9 pending (see §13).
+> WP0–WP6 complete; WP7–WP9 pending (see §13).
 > Per the repo ground rule: the code wins. This document is reconciled after
-> each work package ships. Do not cite sections marked WP5+ as implemented.
+> each work package ships. Do not cite sections marked WP7+ as implemented.
 
 ---
 
@@ -236,7 +236,7 @@ mcp.AddPrompt(server, prompt, handler)
 // Role is type string — no exported constants; use string literal "user"
 ```
 
-### 5.3 OAuth 2.1 (WP5 — baseline done; hardening pending)
+### 5.3 OAuth 2.1 (WP5 — done)
 
 The MCP server embeds a minimal OAuth 2.1 authorization server. Clients
 (claude.ai, Claude Desktop, Claude Code) reach it from any internet address,
@@ -259,7 +259,7 @@ Endpoints:
 - Local-dev passthrough when `MCP_OAUTH_SIGNING_KEY` is empty
 - In-process `IssueROPC` helper for the smoke test (no HTTP surface)
 
-**Hardening (this WP — decisions locked):**
+**Hardening (done):**
 
 1. **redirect_uri allowlist (loopback-aware).** `/oauth/authorize` rejects any
    `redirect_uri` not on the allowlist. Allowed = exact match against
@@ -580,8 +580,8 @@ remain protected at the Go level.
 | WP2 | App-side real implementations: all 10 handlers return real data from DB/files; storage helpers (`ListWorkoutsForMCP`, `ListNotesFiltered`, `HasNarrative`) | **Done** |
 | WP3 | Module boundary tests finalized; `go/parser`-based import analysis replacing raw string scan | **Done** |
 | WP4 | AppClient: `appclient.go` (mTLS HTTP client, `AppError`, `MapAppError`); `appclient_test.go` (real ECDSA cert generation, TLS tests); `main.go` wires `NewAppClient` | **Done** |
-| WP5 | Embedded OAuth 2.1 authorization server; token validation middleware | **Baseline done; hardening pending** (see §5.3) |
-| WP6 | Tool implementations: map all 10 tool stubs to `AppClient.Get` calls; replace `ToolError("not yet implemented")` stubs | **Pending** |
+| WP5 | Embedded OAuth 2.1 authorization server; token validation middleware; hardening (§5.3) | **Done** |
+| WP6 | Tool implementations: all 10 tools proxy real `AppClient.Get` calls (`internal/tools.go`); `tools_test.go` covers path/query/shape + `MapAppError` | **Done** |
 | WP7 | Prompt templates: 4 prompts with real grounding tool calls | **Pending** |
 | WP8 | Deployment: `mcp-server/Dockerfile`, `docker-compose` `mcp` service, reverse-proxy config notes | **Pending** |
 | WP9 | Docs reconciliation: update `CLAUDE.md`, `README.md`, mark this spec implemented | **Pending** |

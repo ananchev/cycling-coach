@@ -323,7 +323,7 @@ These are admin display helpers only; they do not change the Claude prompt forma
 
 ## Current MCP Integration
 
-Two parts. The app-side API is fully implemented; the MCP server's tool/prompt handlers are not yet.
+Two parts. The app-side API and the MCP server's 10 tools are fully implemented; only the 4 prompt handlers remain stubs (WP7).
 
 ### App side — implemented
 
@@ -333,12 +333,12 @@ Two parts. The app-side API is fully implemented; the MCP server's tool/prompt h
 - DTOs intentionally never select excluded fields: `wahoo_tokens`, `wyze_scale_imports.raw_payload_json`, `reports.system_prompt`, `reports.user_prompt`, `reports.full_html`, any credential/env value
 - coverage in `internal/web/mcp_test.go`
 
-### MCP server side — partially implemented
+### MCP server side — tools done, prompts pending
 
-- `mcp-server/` is a thin stateless proxy: MCP tool call → `AppClient.Get` → app `/api/mcp/v1/*` → response shaping → stream back
+- `mcp-server/` is a thin stateless proxy: MCP tool call → `AppClient.Get` → app `/api/mcp/v1/*` → JSON forwarded verbatim as a text result → streamed back
 - two security perimeters: OAuth 2.1 (clients → MCP server) and mTLS + Bearer (MCP server → app via Cloudflare edge)
 - **WP5 complete**: OAuth hardening — Authorization Code + PKCE only (no HTTP password grant), DCR stub, redirect-URI allowlist (loopback always allowed), per-IP rate limit + failed-password lockout, explicit `alg=HS256` JWT assertion, configurable token TTL
-- **WP6 pending**: the 10 tool handlers in `mcp-server/internal/server.go` are stubs returning `"not yet implemented — WP6"`; schemas/input types are final
+- **WP6 complete**: the 10 tool handlers live in `mcp-server/internal/tools.go` (registered via `addTool` in `server.go`); each builds the app path + query from typed input and proxies through `AppClient.Get`. `get_workout` resolves `wahoo_id`→internal id via the list endpoint; `get_workout`/`get_report` enforce exactly-one-form input. No reshaping — the frozen contract owns the JSON shapes. Coverage in `mcp-server/internal/tools_test.go`
 - **WP7 pending**: the 4 prompt handlers are stubs returning placeholder text
 - authoritative work-package tracker: `MCP_SERVER_SPEC.md` §13; architecture summary: `mcp-server/ARCHITECTURE.md`
 - when changing the contract, both `mcp-server/contract/api.md` and the app-side handlers in `internal/web/mcp.go` must move together, and the `/api/mcp/v1/` version prefix must bump on any breaking change

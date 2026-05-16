@@ -10,7 +10,7 @@ import (
 // Capability registration happens here (§6 tools, §7 prompts).
 // Tool implementations are stubs — replaced by real mTLS calls in WP6.
 // Prompt implementations are stubs — replaced by real grounding logic in WP7.
-func NewServer(cfg *Config) *mcp.Server {
+func NewServer(cfg *Config, client *AppClient) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{
 		Name:    "cycling-coach-mcp",
 		Version: "1.0.0",
@@ -20,7 +20,7 @@ func NewServer(cfg *Config) *mcp.Server {
 			"body metrics, training reports, progress KPIs, and athlete profile.",
 	})
 
-	registerTools(s, cfg)
+	registerTools(s, client)
 	registerPrompts(s)
 	return s
 }
@@ -34,6 +34,7 @@ type windowInput struct {
 	From     *string `json:"from,omitempty"     jsonschema:"Start date (YYYY-MM-DD). Defaults to today minus MCP_DEFAULT_WINDOW_DAYS."`
 	To       *string `json:"to,omitempty"       jsonschema:"End date (YYYY-MM-DD). Defaults to today."`
 	LastDays *int    `json:"last_days,omitempty" jsonschema:"Convenience shorthand: from = today minus last_days, to = today."`
+	Limit    *int    `json:"limit,omitempty"    jsonschema:"Maximum number of rows to return (max 200)."`
 }
 
 type blockContextInput struct {
@@ -85,64 +86,56 @@ type getReportInput struct {
 
 // ── Tool registration (§6) ────────────────────────────────────────────────────
 
-func registerTools(s *mcp.Server, _ *Config) {
-	addStubTool[noInput](s, &mcp.Tool{
+func registerTools(s *mcp.Server, client *AppClient) {
+	addTool(s, client, &mcp.Tool{
 		Name:        "get_athlete_profile",
 		Description: "Returns the athlete's profile as markdown. Primary grounding for climb, equipment, and fitness-level advice.",
-	})
+	}, toolGetAthleteProfile)
 
-	addStubTool[noInput](s, &mcp.Tool{
+	addTool(s, client, &mcp.Tool{
 		Name:        "get_zone_config",
 		Description: "Returns FTP, HR max, and all HR/power zone upper bounds. Use before any power- or HR-zone interpretation.",
-	})
+	}, toolGetZoneConfig)
 
-	addStubTool[blockContextInput](s, &mcp.Tool{
+	addTool(s, client, &mcp.Tool{
 		Name:        "get_training_block_context",
 		Description: "Returns a full assembled coaching view of the requested training period — the same grounding the report generator uses. Default tool for block-quality discussion and planning. Pass current=true to get the in-progress block since the last report.",
-	})
+	}, toolGetTrainingBlockContext)
 
-	addStubTool[progressInput](s, &mcp.Tool{
+	addTool(s, client, &mcp.Tool{
 		Name:        "get_progress",
 		Description: "Returns KPIs for the selected period vs the equal-length prior period (aerobic efficiency, TSS, TRIMP, IF, completion rate, weight), plus weekly load series and any saved AI narrative.",
-	})
+	}, toolGetProgress)
 
-	addStubTool[listWorkoutsInput](s, &mcp.Tool{
+	addTool(s, client, &mcp.Tool{
 		Name:        "list_workouts",
 		Description: "Returns a compact list of workouts in the requested date range with key summary metrics. Truncates at MCP_MAX_ROWS with a hint to narrow the range.",
-	})
+	}, toolListWorkouts)
 
-	addStubTool[getWorkoutInput](s, &mcp.Tool{
+	addTool(s, client, &mcp.Tool{
 		Name:        "get_workout",
 		Description: "Returns full detail for a single workout: aggregates, power/HR zone percentages, cadence bands, zone timeline markdown, and any linked ride or general notes.",
-	})
+	}, toolGetWorkout)
 
-	addStubTool[listNotesInput](s, &mcp.Tool{
+	addTool(s, client, &mcp.Tool{
 		Name:        "list_notes",
 		Description: "Returns athlete notes (ride RPE, general notes, body metrics) filtered by date range, type, workout linkage, or text substring.",
-	})
+	}, toolListNotes)
 
-	addStubTool[windowInput](s, &mcp.Tool{
+	addTool(s, client, &mcp.Tool{
 		Name:        "get_body_metrics",
 		Description: "Returns body metric readings (weight, body fat, muscle mass, body water, BMR) for the requested period, with first-to-last deltas. Wyze-deduplication aware.",
-	})
+	}, toolGetBodyMetrics)
 
-	addStubTool[listReportsInput](s, &mcp.Tool{
+	addTool(s, client, &mcp.Tool{
 		Name:        "list_reports",
 		Description: "Returns a list of training reports and plans with metadata (type, dates, has_summary, has_narrative, delivery status). Default limit 10.",
-	})
+	}, toolListReports)
 
-	addStubTool[getReportInput](s, &mcp.Tool{
+	addTool(s, client, &mcp.Tool{
 		Name:        "get_report",
 		Description: "Returns the full summary and narrative markdown for a single training report or plan. Lookup by id, by type+week_start, or by latest_type.",
-	})
-}
-
-// addStubTool registers a tool whose handler returns a not-yet-implemented error.
-// WP6 replaces each stub with a real mTLS call to the app's /api/mcp/v1/* endpoint.
-func addStubTool[In any](s *mcp.Server, t *mcp.Tool) {
-	mcp.AddTool(s, t, func(_ context.Context, _ *mcp.CallToolRequest, _ In) (*mcp.CallToolResult, any, error) {
-		return ToolError("not yet implemented — WP6")
-	})
+	}, toolGetReport)
 }
 
 // ── Prompt registration (§7) ──────────────────────────────────────────────────
