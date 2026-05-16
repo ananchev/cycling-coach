@@ -435,7 +435,8 @@ for LLM consumption, and streams results back.
 are stubs (WP6/WP7 pending).
 
 Key docs:
-- [`mcp-server/README.md`](mcp-server/README.md) — MCP server overview, config, deployment
+- [`mcp-server/README.md`](mcp-server/README.md) — MCP server capabilities, config, deployment
+- [`mcp-server/ARCHITECTURE.md`](mcp-server/ARCHITECTURE.md) — MCP server internals: topology, thin-proxy design, security model
 - [`docs/mcp-api.md`](docs/mcp-api.md) — `/api/mcp/v1/*` endpoint reference
 - [`mcp-server/contract/api.md`](mcp-server/contract/api.md) — frozen integration contract with full shapes
 
