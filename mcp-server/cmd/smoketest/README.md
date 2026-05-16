@@ -24,11 +24,11 @@ full read path is exercised end-to-end.
 | `GET /api/mcp/v1/block-context?block=current` | Composed coaching context |
 | `GET /api/mcp/v1/progress` | KPI snapshot |
 | `GET /api/mcp/v1/workouts?limit=5` | Workout list |
-| `GET /api/mcp/v1/workouts/{id}` | First workout from list; skips with `list call failed` if the list check itself failed |
+| `GET /api/mcp/v1/workouts/{id}` | First workout from list; skips with `list call failed` if the list check itself failed, or `no workouts in database` if the list returned empty |
 | `GET /api/mcp/v1/notes?limit=5` | Notes list |
 | `GET /api/mcp/v1/body-metrics?limit=5` | Body metrics |
 | `GET /api/mcp/v1/reports?limit=5` | Report list |
-| `GET /api/mcp/v1/reports/{id}` | First report from list; skips with `list call failed` if the list check itself failed |
+| `GET /api/mcp/v1/reports/{id}` | First report from list; skips with `list call failed` if the list check itself failed, or `no reports in database` if the list returned empty |
 
 ### Section 2 — OAuth in-process
 

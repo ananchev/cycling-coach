@@ -18,5 +18,18 @@ services:
     env_file:
       - .env
 
+  mcp-server:
+    build:
+      context: ./mcp-server
+    container_name: mcp-server
+    restart: unless-stopped
+    ports:
+      - "8091:8091"
+    volumes:
+      - mcp-certs:/app/certs:ro
+    env_file:
+      - mcp-server/.env
+
 volumes:
   coach-data:
+  mcp-certs:

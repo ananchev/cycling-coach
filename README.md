@@ -374,126 +374,21 @@ Then:
 - Watch application logs live from the admin UI
 - Use this to confirm webhook arrival, sync behavior, processing, and report generation
 
-## API / Curl Examples
+## API
 
-The HTTP API remains available for automation, testing, and debugging.
+The HTTP API is available for automation, testing, and debugging. See
+[`docs/api.md`](docs/api.md) for the full route table and curl examples.
 
-### Sync workouts
+## MCP Server
 
-```bash
-curl -X POST http://localhost:8080/api/sync
-```
+A separate read-only [Model Context Protocol](https://modelcontextprotocol.io) server
+(`mcp-server/`) lets you have grounded coaching conversations directly in claude.ai or
+any MCP-capable client. It exposes all the athlete data — workouts, metrics, zone config,
+notes, body metrics, reports, and progress KPIs — as MCP tools.
 
-Optional date range:
-
-```bash
-curl -X POST http://localhost:8080/api/sync \
-  -H 'Content-Type: application/json' \
-  -d '{"from":"2026-03-01","to":"2026-03-31"}'
-```
-
-Webhook note:
-
-- the polling API and webhook payloads are not treated as identical
-- polling uses top-level workout fields plus nested `workout_summary`
-- the webhook uses nested workout fields under `workout_summary.workout`
-- the webhook FIT URL is read from `workout_summary.file.url`
-- the current implementation converts the webhook payload into the shared ingestion shape before inserting/downloading
-
-### Process FIT files
-
-```bash
-curl -X POST http://localhost:8080/api/process
-```
-
-Reprocess everything:
-
-```bash
-curl -X POST http://localhost:8080/api/process \
-  -H 'Content-Type: application/json' \
-  -d '{"reprocess_all":true}'
-```
-
-### Generate a report or plan directly
-
-```bash
-curl -X POST http://localhost:8080/api/report \
-  -H 'Content-Type: application/json' \
-  -d '{"type":"weekly_report","week_start":"2026-03-23","week_end":"2026-04-04"}'
-```
-
-```bash
-curl -X POST http://localhost:8080/api/report \
-  -H 'Content-Type: application/json' \
-  -d '{"type":"weekly_plan","week_start":"2026-04-05","week_end":"2026-04-11","user_prompt":"Travelling Tuesday, keep Wednesday short"}'
-```
-
-### Send a generated report
-
-```bash
-curl -X POST http://localhost:8080/api/report/send \
-  -H 'Content-Type: application/json' \
-  -d '{"report_id":1}'
-```
-
-### Create a note from the admin/API side
-
-```bash
-curl -X POST http://localhost:8080/api/notes \
-  -H 'Content-Type: application/json' \
-  -d '{"type":"note","note":"Travel day, skipped training","workout_id":1421}'
-```
-
-### Filter body metrics by date
-
-```bash
-curl "http://localhost:8080/api/body-metrics?from=2026-03-01&to=2026-03-31"
-```
-
-### Sync Wyze body metrics
-
-```bash
-curl -X POST http://localhost:8080/api/wyze/sync \
-  -H 'Content-Type: application/json' \
-  -d '{"from":"2026-04-01","to":"2026-04-09"}'
-```
-
-### List Wyze tab records
-
-```bash
-curl "http://localhost:8080/api/wyze/records?from=2026-04-01&to=2026-04-09"
-```
-
-### List explicit Wyze conflicts
-
-```bash
-curl http://localhost:8080/api/wyze/conflicts
-```
-
-### Delete a duplicate manual row from the Wyze table
-
-```bash
-curl -X DELETE "http://localhost:8080/api/wyze/records/14?source=manual"
-```
-
-### Delete a duplicate Wyze row from the Wyze table
-
-```bash
-curl -X DELETE "http://localhost:8080/api/wyze/records/18?source=wyze"
-```
-
-### Delete the manual or Wyze side of an explicit tracked conflict
-
-```bash
-curl -X DELETE "http://localhost:8080/api/wyze/conflicts/1?side=manual"
-curl -X DELETE "http://localhost:8080/api/wyze/conflicts/1?side=wyze"
-```
-
-### Download workout FIT time-series data
-
-```bash
-curl -O http://localhost:8080/api/workouts/1421/timeseries.csv
-```
+See [`mcp-server/README.md`](mcp-server/README.md) for setup, configuration, and
+deployment. The `/api/mcp/v1/*` endpoints the MCP server calls are documented in
+[`docs/mcp-api.md`](docs/mcp-api.md).
 
 ## Data Model
 
@@ -528,5 +423,11 @@ make run
 
 ## Related Docs
 
-- [`CLAUDE.md`](/Users/ananchev/Development/cycling-coach/CLAUDE.md) for repo-specific development guidance
-- [`ARCHITECTURE.md`](/Users/ananchev/Development/cycling-coach/ARCHITECTURE.md) for an implementation-aligned architecture summary
+| Document | Content |
+|----------|---------|
+| [`CLAUDE.md`](CLAUDE.md) | Repo-specific development guidance for Claude Code |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Implementation-aligned architecture reference |
+| [`docs/api.md`](docs/api.md) | Full HTTP API route table and curl examples |
+| [`docs/mcp-api.md`](docs/mcp-api.md) | `/api/mcp/v1/*` endpoint reference |
+| [`mcp-server/README.md`](mcp-server/README.md) | MCP server — goal, topology, config, deployment |
+| [`mcp-server/cmd/smoketest/README.md`](mcp-server/cmd/smoketest/README.md) | MCP smoke test — all 21 checks and failure-mode examples |

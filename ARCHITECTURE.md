@@ -318,6 +318,8 @@ Current limitation:
 
 ## 8. Active HTTP Surface
 
+For the full route table with curl examples see [`docs/api.md`](docs/api.md).
+
 ### Public/integration routes
 
 - `GET /health`
@@ -359,6 +361,23 @@ Current limitation:
 - `DELETE /api/notes/{id}`
 - `GET /api/logs/stream`
 
+### MCP integration routes (read-only, separate auth layer)
+
+Protected by Cloudflare mTLS (Layer 1) and Bearer API key (Layer 2). Called by the
+MCP server; not intended for direct browser or admin use. Full shape reference in
+[`docs/mcp-api.md`](docs/mcp-api.md).
+
+- `GET /api/mcp/v1/profile`
+- `GET /api/mcp/v1/zone-config`
+- `GET /api/mcp/v1/workouts`
+- `GET /api/mcp/v1/workouts/{id}`
+- `GET /api/mcp/v1/block-context`
+- `GET /api/mcp/v1/progress`
+- `GET /api/mcp/v1/notes`
+- `GET /api/mcp/v1/body-metrics`
+- `GET /api/mcp/v1/reports`
+- `GET /api/mcp/v1/reports/{id}`
+
 ## 9. Active Telegram Surface
 
 Implemented commands:
@@ -388,7 +407,39 @@ The admin UI also has a separate display-only formatting path in [`internal/repo
 
 That path is for admin inspection only and does not alter the main Claude prompt assembly.
 
-## 11. Known Doc Drift Resolved Here
+## 11. MCP Server
+
+The MCP server lives in `mcp-server/` as a **separate Go module** (`mcp-server/go.mod`).
+It shares no Go packages with the cycling-coach app.
+
+```
+MCP Client (claude.ai / Claude Desktop / Claude Code)
+        │ OAuth 2.1 Bearer + HTTPS
+        ▼
+MCP Server (mcp-server/, port 8091)
+  • Streamable HTTP transport
+  • 10 read-only tools + 4 prompt templates
+  • Embedded OAuth 2.1 authorization server
+        │ mTLS + HTTPS (Cloudflare edge)
+        │ GET /api/mcp/v1/*
+        ▼
+cycling-coach app (port 8080)
+  • 10 read-only /api/mcp/v1/* endpoints
+```
+
+The MCP server is a thin stateless proxy: it accepts MCP tool calls, translates them
+into HTTP GET requests against the app's `/api/mcp/v1/*` endpoints, shapes the JSON
+for LLM consumption, and streams results back.
+
+**Implementation status:** OAuth hardening complete (WP5). Tool and prompt handlers
+are stubs (WP6/WP7 pending).
+
+Key docs:
+- [`mcp-server/README.md`](mcp-server/README.md) — MCP server overview, config, deployment
+- [`docs/mcp-api.md`](docs/mcp-api.md) — `/api/mcp/v1/*` endpoint reference
+- [`mcp-server/contract/api.md`](mcp-server/contract/api.md) — frozen integration contract with full shapes
+
+## 12. Known Doc Drift Resolved Here
 
 The current codebase does not implement the following older design elements:
 
