@@ -266,7 +266,10 @@ func (s *smokeTest) runMCPSection(mcpURL string) {
 	s.httpCheck(hc, "GET /.well-known/oauth-authorization-server",
 		"GET", mcpURL+"/.well-known/oauth-authorization-server", nil, "", http.StatusOK)
 
-	// 3. DCR stub — POST /register returns 201 with client_id.
+	// 3. CORS preflight — browser clients (claude.ai web) fail without it.
+	s.corsPreflightCheck(hc, mcpURL)
+
+	// 4. DCR — POST /register returns 201 with client_id + redirect_uris echo.
 	s.dcrCheck(hc, mcpURL)
 
 	// 4. Negative: password grant must be rejected (hardening verification).
@@ -297,24 +300,60 @@ func (s *smokeTest) runMCPSection(mcpURL string) {
 }
 
 func (s *smokeTest) dcrCheck(hc *http.Client, mcpURL string) {
-	label := "POST /register (DCR stub)"
+	label := "POST /register (DCR — client_id + redirect_uris echo)"
 	start := time.Now()
+	const cb = "https://claude.ai/api/mcp/auth_callback"
 	status, body, err := httpDo(hc, "POST", mcpURL+"/register",
 		map[string]string{"Content-Type": "application/json"},
-		`{"client_name":"cycling-coach-mcp-smoketest"}`)
+		`{"client_name":"cycling-coach-mcp-smoketest","redirect_uris":["`+cb+`"]}`)
 	dur := time.Since(start)
 	if err != nil {
 		s.record(false, label, 0, err.Error(), dur)
 		return
 	}
-	ok := status == http.StatusCreated && strings.Contains(body, "client_id")
-	detail := ""
+	// RFC 7591 §3.2.1: the response must echo the registered metadata. claude.ai
+	// aborts before /oauth/authorize if its redirect_uris is not confirmed here.
+	ok := status == http.StatusCreated &&
+		strings.Contains(body, "client_id") &&
+		strings.Contains(body, cb)
+	detail := truncate(body, 80)
 	if ok {
-		detail = "client_id present"
-	} else {
-		detail = truncate(body, 80)
+		detail = "client_id + redirect_uris echoed"
 	}
 	s.record(ok, label, status, detail, dur)
+}
+
+// corsPreflightCheck verifies the CORS preflight that browser MCP clients
+// (claude.ai web) send before the real request: OPTIONS must return 2xx
+// WITHOUT auth and carry Access-Control-Allow-Origin/-Methods. If RequireBearer
+// 401s the preflight or the headers are absent, the browser aborts and the
+// connector "can't reach" the server even though non-browser clients work.
+func (s *smokeTest) corsPreflightCheck(hc *http.Client, mcpURL string) {
+	label := "OPTIONS /mcp — CORS preflight (browser path)"
+	start := time.Now()
+	req, err := http.NewRequest(http.MethodOptions, mcpURL+"/mcp", nil)
+	if err != nil {
+		s.record(false, label, 0, err.Error(), time.Since(start))
+		return
+	}
+	req.Header.Set("Origin", "https://claude.ai")
+	req.Header.Set("Access-Control-Request-Method", "POST")
+	resp, err := hc.Do(req)
+	dur := time.Since(start)
+	if err != nil {
+		s.record(false, label, 0, err.Error(), dur)
+		return
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body) //nolint:errcheck
+	acao := resp.Header.Get("Access-Control-Allow-Origin")
+	acam := resp.Header.Get("Access-Control-Allow-Methods")
+	ok := resp.StatusCode >= 200 && resp.StatusCode < 300 && acao != "" && acam != ""
+	detail := fmt.Sprintf("status=%d ACAO=%q", resp.StatusCode, truncate(acao, 32))
+	if ok {
+		detail = "preflight 2xx + Access-Control-Allow-Origin/-Methods"
+	}
+	s.record(ok, label, resp.StatusCode, detail, dur)
 }
 
 // protectedResourceCheck verifies the RFC 9728 metadata document is reachable

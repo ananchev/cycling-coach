@@ -25,7 +25,7 @@ Do this once, in order:
    it is the OAuth issuer and the RFC 9728 `resource` identifier; a wrong value
    breaks discovery.
 4. **Run the smoke test against the deployed origin** (`MCP_SERVER_URL=https://mcp.<domain>`)
-   and confirm all 22 checks pass (see §5).
+   and confirm all 23 checks pass (see §5).
 5. **Add the custom connector in Claude** pointing at `MCP_PUBLIC_URL` (see §4).
 
 **Watch-item:** this server issues no refresh tokens (locked decision §5.3.4).
@@ -84,6 +84,7 @@ Requirements:
 | Transport | Streamable HTTP. Disable response buffering and proxy read timeouts on `POST /mcp` so streamed responses are not held or cut. |
 | Public reachability | Anthropic connects from its cloud (not your browser). The origin must be reachable from the public internet, including the two `/.well-known/*` paths and `/register`, `/oauth/*`, `/mcp`. |
 | Path passthrough | Pass the full path and `Authorization` header unchanged. Do not strip `/.well-known/`. |
+| CORS / preflight | The server emits CORS headers and answers `OPTIONS` itself (see `internal/cors.go`). The proxy must pass `OPTIONS` through and not strip `Access-Control-*` — claude.ai's web client is browser-based and aborts the connector on a failed preflight. |
 | `MCP_PUBLIC_URL` | Set to the externally visible origin (e.g. `https://mcp.example.com`), matching what the proxy serves — used verbatim in issued metadata. |
 
 Rate limiting is already enforced in-process per IP on `/oauth/authorize`,
@@ -154,7 +155,7 @@ Bearer check is bypassed entirely.
 ## 5. Pre-flight verification
 
 Before connecting Claude, prove the trust chain end-to-end with the smoke test
-(Section 3 covers the full discovery + PKCE path, 22 checks total):
+(Section 3 covers the full discovery + PKCE path, 23 checks total):
 
 ```sh
 MCP_APP_BASE_URL=https://cycling-coach.example.com \
@@ -195,6 +196,9 @@ operator knows what to expect:
   revisit this decision.
 - **DCR is a non-validating stub.** `/register` returns a fixed `client_id`;
   access control is password + PKCE + redirect allowlist, not client identity.
+  It does echo the client's `redirect_uris`/`client_name`/`scope` back per
+  RFC 7591 §3.2.1 — strict clients (claude.ai) abort before `/oauth/authorize`
+  if their callback is not confirmed in the registration response.
 
 ---
 
@@ -202,8 +206,12 @@ operator knows what to expect:
 
 | Symptom | Likely cause |
 |---------|--------------|
-| Claude "couldn't connect" immediately after entering the URL | `/.well-known/oauth-protected-resource` not reachable, not HTTPS, or `MCP_PUBLIC_URL` ≠ the public origin |
+| Claude "couldn't connect" immediately after entering the URL | `/.well-known/oauth-protected-resource` not reachable, not HTTPS, `MCP_PUBLIC_URL` ≠ the public origin, **or** the CORS preflight is blocked (proxy strips `Access-Control-*` / answers `OPTIONS /mcp` itself with a non-2xx — the server must answer it) |
 | Connects then auth never starts | 401 missing the `resource_metadata` pointer, or `/.well-known/oauth-authorization-server` unreachable |
+| Registers (DCR `201`) but never reaches the consent page | Registration response not echoing the client's `redirect_uris` (RFC 7591 §3.2.1) — claude.ai will not call `/oauth/authorize` until its callback is confirmed |
+| `/oauth/authorize` → `400 redirect_uri not allowed` | The claude.ai callback is not in `MCP_OAUTH_ALLOWED_REDIRECTS` (exact `https://claude.ai/api/mcp/auth_callback`) |
+| Tool calls return `403` (connector otherwise fine) | MCP server reaching the app without the mTLS client cert — `MCP_APP_CLIENT_CERT`/`MCP_APP_CLIENT_KEY` unset/mispathed in the container (Cloudflare mTLS gate on the app blocks it) |
+| Tool calls return `401` (connector otherwise fine) | `MCP_APP_API_KEY` unset/wrong in the container — note the MCP server reads `MCP_APP_API_KEY`, **not** the app's `MCP_API_KEY` name; values must be equal |
 | Consent form submits but redirect fails | The claude.ai callback is not in `MCP_OAUTH_ALLOWED_REDIRECTS` (must be the exact `https://claude.ai/api/mcp/auth_callback`) |
 | Works locally, fails in prod | Origin behind the app's mTLS policy (must be exempt), or proxy buffering/timeouts on `/mcp` |
 | Tools return "app unavailable" | MCP server reachable but its mTLS/`MCP_APP_API_KEY` to the cycling-coach app is wrong (Perimeter 2, see ARCHITECTURE §4) |

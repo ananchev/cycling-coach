@@ -86,7 +86,7 @@ testdata/            sample FIT file
 
 ```text
 cmd/server/          MCP server entrypoint
-cmd/smoketest/       end-to-end trust-chain diagnostic (22 checks)
+cmd/smoketest/       end-to-end trust-chain diagnostic (23 checks)
 internal/            config, appclient (mTLS proxy), oauth, ratelimit, server (tools/prompts), shape
 contract/api.md      frozen /api/mcp/v1/* integration contract
 testdata/            mTLS cert fixtures (git-ignored)
@@ -323,7 +323,7 @@ These are admin display helpers only; they do not change the Claude prompt forma
 
 ## Current MCP Integration
 
-Both parts fully implemented (WP0–WP9): the app-side `/api/mcp/v1/*` API, and the MCP server's 10 tools + 4 prompts + hardened OAuth + RFC 9728 discovery + deployment. The only open item is operator-side and cannot be automated — the live claude.ai connect, documented in `mcp-server/DEPLOYMENT.md` → "Manual step".
+Both parts fully implemented (WP0–WP10): the app-side `/api/mcp/v1/*` API, and the MCP server's 10 tools + 4 prompts + hardened OAuth + RFC 9728 discovery + deployment. The live claude.ai connect has been completed against the production deployment (`https://mcp-coach.tonio.cc`); WP10 captures the fixes that bring-up surfaced (CORS + RFC 7591 DCR `redirect_uris` echo). The operator procedure remains in `mcp-server/DEPLOYMENT.md` → "Manual step".
 
 ### App side — implemented
 
@@ -337,11 +337,12 @@ Both parts fully implemented (WP0–WP9): the app-side `/api/mcp/v1/*` API, and 
 
 - `mcp-server/` is a thin stateless proxy: MCP tool call → `AppClient.Get` → app `/api/mcp/v1/*` → JSON forwarded verbatim as a text result → streamed back
 - two security perimeters: OAuth 2.1 (clients → MCP server) and mTLS + Bearer (MCP server → app via Cloudflare edge)
-- **WP5 complete**: OAuth hardening — Authorization Code + PKCE only (no HTTP password grant), DCR stub, redirect-URI allowlist (loopback always allowed), per-IP rate limit + failed-password lockout, explicit `alg=HS256` JWT assertion, configurable token TTL
+- **WP5 complete**: OAuth hardening — Authorization Code + PKCE only (no HTTP password grant), DCR stub (fixed `client_id`, but echoes the client's `redirect_uris` per RFC 7591 §3.2.1 — see WP10), redirect-URI allowlist (loopback always allowed), per-IP rate limit + failed-password lockout, explicit `alg=HS256` JWT assertion, configurable token TTL
 - **WP6 complete**: the 10 tool handlers live in `mcp-server/internal/tools.go` (registered via `addTool` in `server.go`); each builds the app path + query from typed input and proxies through `AppClient.Get`. `get_workout` resolves `wahoo_id`→internal id via the list endpoint; `get_workout`/`get_report` enforce exactly-one-form input. No reshaping — the frozen contract owns the JSON shapes. Coverage in `mcp-server/internal/tools_test.go`
 - **WP7 complete**: the 4 prompt handlers live in `mcp-server/internal/prompts.go` (registered in `server.go`). Each returns one `Role:"user"` message that frames the task from its arguments and instructs the model to call its WP6 grounding tools first. Prompt rendering performs no app calls — stays thin/stateless, can't fail on app downtime. Coverage in `mcp-server/internal/prompts_test.go`
-- **WP8 complete**: `Dockerfile` + compose `mcp-server` service; RFC 9728 protected-resource metadata (`GET /.well-known/oauth-protected-resource`) and the `WWW-Authenticate: …, resource_metadata="…"` pointer on 401 in `RequireBearer` — the MCP-spec-mandated discovery chain claude.ai follows (closed the §5.3 connectivity blocker). Operator/connector guide in `mcp-server/DEPLOYMENT.md`; smoke test §3 gained a protected-resource check (22 total). `aud`/`resource` + refresh tokens remain intentionally out (locked §5.3.6/§5.3.4)
+- **WP8 complete**: `Dockerfile` + compose `mcp-server` service; RFC 9728 protected-resource metadata (`GET /.well-known/oauth-protected-resource`) and the `WWW-Authenticate: …, resource_metadata="…"` pointer on 401 in `RequireBearer` — the MCP-spec-mandated discovery chain claude.ai follows (closed the §5.3 connectivity blocker). Operator/connector guide in `mcp-server/DEPLOYMENT.md`; smoke test §3 gained a protected-resource check (23 total after WP10). `aud`/`resource` + refresh tokens remain intentionally out (locked §5.3.6/§5.3.4)
 - **WP9 complete**: all docs reconciled to the shipped code (spec marked implemented; root + `mcp-server` README/ARCHITECTURE aligned; the manual claude.ai live-connect step documented in `mcp-server/DEPLOYMENT.md`)
+- **WP10 complete** (production bring-up fixes, found connecting the live claude.ai connector): (1) `internal/cors.go` — a `CORS` middleware wrapping the whole mux (`internal.CORS(mux)` in `cmd/server/main.go`), answering `OPTIONS` preflight with 204 *before* `RequireBearer` and exposing `WWW-Authenticate`; without it claude.ai's browser fetch is blocked and the connector "can't reach" the server though non-browser clients work. (2) `internal/oauth.go` `Register` now parses the request and echoes `redirect_uris`/`client_name`/`scope` (RFC 7591 §3.2.1) — claude.ai aborts before `/oauth/authorize` if its callback is not confirmed. Smoke test gained a CORS-preflight check and the DCR check now asserts the `redirect_uris` echo. Coverage: `internal/cors_test.go`, extended `internal/oauth_test.go`. The remaining four bring-up issues were deployment config, not code (Cloudflare 2-level-subdomain TLS, NPM upstream IP, and the Ansible-omitted env vars `MCP_PUBLIC_URL` / `MCP_OAUTH_ALLOWED_REDIRECTS` / `MCP_APP_CLIENT_CERT`+`KEY` / `MCP_APP_API_KEY`)
 - **Manual, not automatable**: the live claude.ai connect — deploy behind `mcp.<domain>`, set `MCP_OAUTH_ALLOWED_REDIRECTS=https://claude.ai/api/mcp/auth_callback` and `MCP_PUBLIC_URL` to the public origin, run the smoke test against it, then add the custom connector. Watch-item: if a Claude client rejects the connector for advertising no `refresh_token` grant, revisit §5.3.4. Full procedure: `mcp-server/DEPLOYMENT.md` → "Manual step"
 - authoritative work-package tracker: `MCP_SERVER_SPEC.md` §13; architecture summary: `mcp-server/ARCHITECTURE.md`
 - when changing the contract, both `mcp-server/contract/api.md` and the app-side handlers in `internal/web/mcp.go` must move together, and the `/api/mcp/v1/` version prefix must bump on any breaking change

@@ -213,7 +213,7 @@ MCP_SERVER_URL=http://localhost:8091 \
   go run ./cmd/smoketest/
 ```
 
-Full reference — all 22 checks and failure-mode examples:
+Full reference — all 23 checks and failure-mode examples:
 [`cmd/smoketest/README.md`](cmd/smoketest/README.md).
 
 ---
@@ -224,7 +224,7 @@ Full reference — all 22 checks and failure-mode examples:
 |----------|---------|
 | [`DEPLOYMENT.md`](DEPLOYMENT.md) | Deploy, reverse proxy, the Claude discovery handshake, connector setup, verification, troubleshooting |
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | Topology, thin-proxy design, security model, request flow, WP status |
-| [`cmd/smoketest/README.md`](cmd/smoketest/README.md) | End-to-end trust-chain smoke test (22 checks) |
+| [`cmd/smoketest/README.md`](cmd/smoketest/README.md) | End-to-end trust-chain smoke test (23 checks) |
 | [`contract/api.md`](contract/api.md) | Frozen integration contract — all 10 endpoint shapes, fixtures |
 | [`../docs/mcp-api.md`](../docs/mcp-api.md) | App-side `/api/mcp/v1/*` endpoint reference |
 | [`../README.md`](../README.md) | Main cycling-coach app overview (the coaching loop) |

@@ -280,8 +280,11 @@ Endpoints:
    tokens are not client-scoped — single-tenant). `registration_endpoint` is
    advertised in metadata so claude.ai's connector can complete its handshake.
    `client_id` is accepted but not validated for access control (password +
-   PKCE + redirect allowlist are the controls). *Verify against real claude.ai
-   at WP8 — this is a potential connectivity blocker, not just hardening.*
+   PKCE + redirect allowlist are the controls). The response **does** echo the
+   client's `redirect_uris`/`client_name`/`scope` per RFC 7591 §3.2.1 — verified
+   against real claude.ai (WP10): without the echo the connector aborts before
+   `/oauth/authorize`, so this was indeed a connectivity blocker, not just
+   hardening.
 4. **Configurable token TTL.** Access-token lifetime is `MCP_OAUTH_TOKEN_TTL`
    (Go duration, default `1h`). No refresh tokens — deliberately out of scope
    for a single-user server (avoids rotation / reuse-detection / revocation
@@ -628,7 +631,7 @@ WP8 and WP9 require all prior WPs.
 
 - Metadata advertises `registration_endpoint`; `grant_types_supported` lists
   **only** `authorization_code`
-- `POST /register` returns a `client_id` (RFC 7591 minimal stub)
+- `POST /register` returns a `client_id` and echoes `redirect_uris` (RFC 7591 minimal stub, §3.2.1-compliant)
 - `/oauth/authorize` rejects a `redirect_uri` that is neither on
   `MCP_OAUTH_ALLOWED_REDIRECTS` nor a loopback URI (`invalid_request`); accepts
   an allowlisted HTTPS URI and any loopback URI (any port)
