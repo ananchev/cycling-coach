@@ -50,7 +50,7 @@ func main() {
 		"oauth_enabled", cfg.OAuthSigningKey != "",
 	)
 
-	if err := http.ListenAndServe(cfg.HTTPAddr, mux); err != nil {
+	if err := http.ListenAndServe(cfg.HTTPAddr, internal.CORS(mux)); err != nil {
 		slog.Error("server stopped", "err", err)
 		os.Exit(1)
 	}
