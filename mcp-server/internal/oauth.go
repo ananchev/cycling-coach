@@ -99,25 +99,53 @@ func (o *OAuthServer) ProtectedResourceMetadata(w http.ResponseWriter, r *http.R
 
 // ── Dynamic Client Registration (RFC 7591 stub) ──────────────────────────────
 
-// Register handles POST /register — returns a fixed client_id.
-// This minimal stub satisfies RFC 7591 so clients like claude.ai that perform
-// Dynamic Client Registration can complete their handshake. No client registry
-// is maintained; client_id is not validated on subsequent token requests.
+// clientRegistrationRequest is the subset of the RFC 7591 client metadata we
+// read so it can be echoed back in the registration response.
+type clientRegistrationRequest struct {
+	RedirectURIs []string `json:"redirect_uris"`
+	ClientName   string   `json:"client_name"`
+	Scope        string   `json:"scope"`
+}
+
+// Register handles POST /register — a non-validating RFC 7591 stub that
+// returns a fixed client_id (no client registry is maintained; client_id is
+// not validated on subsequent token requests).
+//
+// RFC 7591 §3.2.1 requires the response to return the client's registered
+// metadata. Strict clients (claude.ai) verify their redirect_uris round-trips
+// here; if it is absent they treat registration as failed and abort before
+// ever calling /oauth/authorize. So the request body is parsed and
+// redirect_uris (plus client_name/scope) are echoed back.
 func (o *OAuthServer) Register(w http.ResponseWriter, r *http.Request) {
 	if !o.limiter.allow(clientIP(r)) {
 		oauthError(w, "too_many_requests", "rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
-	io.Copy(io.Discard, r.Body) //nolint:errcheck
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(map[string]any{ //nolint:errcheck
+
+	var req clientRegistrationRequest
+	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	_ = json.Unmarshal(body, &req) // tolerate empty/garbage bodies (stub)
+
+	resp := map[string]any{
 		"client_id":                  "cycling-coach-mcp-client",
 		"client_id_issued_at":        time.Now().Unix(),
 		"token_endpoint_auth_method": "none",
 		"grant_types":                []string{"authorization_code"},
 		"response_types":             []string{"code"},
-	})
+	}
+	if len(req.RedirectURIs) > 0 {
+		resp["redirect_uris"] = req.RedirectURIs
+	}
+	if req.ClientName != "" {
+		resp["client_name"] = req.ClientName
+	}
+	if req.Scope != "" {
+		resp["scope"] = req.Scope
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(resp) //nolint:errcheck
 }
 
 // ── Authorization Code flow ──────────────────────────────────────────────────

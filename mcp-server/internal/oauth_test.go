@@ -143,6 +143,49 @@ func TestOAuthServer_Register_ReturnsClientID(t *testing.T) {
 	}
 }
 
+// RFC 7591 §3.2.1: the registration response must return the client's
+// registered metadata. claude.ai aborts before /oauth/authorize if its
+// redirect_uris is not confirmed here.
+func TestOAuthServer_Register_EchoesRedirectURIs(t *testing.T) {
+	srv := newTestOAuthServer()
+	body := `{"client_name":"claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}`
+	req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	srv.Register(rr, req)
+
+	var resp map[string]any
+	json.NewDecoder(rr.Body).Decode(&resp)
+
+	uris, ok := resp["redirect_uris"].([]any)
+	if !ok || len(uris) != 1 || uris[0] != "https://claude.ai/api/mcp/auth_callback" {
+		t.Fatalf("redirect_uris not echoed back: %v", resp["redirect_uris"])
+	}
+	if resp["client_name"] != "claude" {
+		t.Errorf("client_name = %v, want echoed back", resp["client_name"])
+	}
+}
+
+// An empty/garbage body must not panic and must still return a client_id.
+func TestOAuthServer_Register_ToleratesEmptyBody(t *testing.T) {
+	srv := newTestOAuthServer()
+	req := httptest.NewRequest(http.MethodPost, "/register", strings.NewReader(""))
+	rr := httptest.NewRecorder()
+	srv.Register(rr, req)
+
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want 201", rr.Code)
+	}
+	var resp map[string]any
+	json.NewDecoder(rr.Body).Decode(&resp)
+	if _, ok := resp["client_id"]; !ok {
+		t.Error("response missing client_id")
+	}
+	if _, ok := resp["redirect_uris"]; ok {
+		t.Error("redirect_uris must be omitted when none were requested")
+	}
+}
+
 // ── AuthorizeForm (GET) ───────────────────────────────────────────────────────
 
 func TestOAuthServer_AuthorizeForm_AllowlistedRedirect_ReturnsForm(t *testing.T) {
