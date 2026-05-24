@@ -31,7 +31,7 @@ is wrong or absent.
 
 ## Conventions
 
-- All endpoints are `GET`. No mutations.
+- All read endpoints are `GET`. Two opt-in `PUT`/`DELETE` write endpoints exist under `/prompts/{filename}` — see the **Prompt-mutation API** section at the bottom — and are off by default.
 - Date params: `YYYY-MM-DD` strings.
 - Timestamps: RFC 3339, e.g. `"2025-11-04T07:12:33Z"`.
 - Optional numeric/string fields are `null` in JSON when absent — never omitted.
@@ -290,6 +290,81 @@ Full report content. `id` = integer row id from the list endpoint.
 `full_html`, `system_prompt`, and `user_prompt` are never returned by this endpoint.
 
 **Response 404:** `{ "error": "not found" }`
+
+---
+
+## Prompt-mutation API *(opt-in, off by default)*
+
+Two write endpoints under `/api/mcp/v1/prompts/{filename}` let the MCP server
+update or remove prompt override files. Both are off by default and gated by
+**two** env vars on the app — fail closed:
+
+| Env var | Behaviour |
+|---------|-----------|
+| `MCP_PROMPT_WRITES_ENABLED=false` (default) | Every write returns `403`. |
+| `MCP_WRITABLE_PROMPTS` unset/empty | Every write returns `403` even if `MCP_PROMPT_WRITES_ENABLED=true`. |
+| `MCP_WRITABLE_PROMPTS=report_user.md,plan_user.md` | Only the listed filenames accept writes; others get `403`. |
+| `MCP_WRITABLE_PROMPTS=all` | Convenience sentinel — every registered template is writable. |
+
+`{filename}` must match one of: `report_user.md`, `plan_user.md`,
+`progress_system.md`, `progress_user.md`, `profile_evolve_user.md`,
+`profile_patch_user.md`. Anything else returns `404`.
+
+### PUT /api/mcp/v1/prompts/{filename}
+
+Writes (or overwrites) the override file. Request body:
+
+```json
+{ "body": "<full markdown body>" }
+```
+
+The loader runs four validators before persisting; a failed write returns
+`400` with every reason concatenated in `error`:
+
+- trimmed body ≥ 200 characters
+- every variable declared for the template appears as `{{name}}` at least once
+- every `{{name}}` in the body matches a declared variable (no unknowns)
+- required markers (set today for `report_user.md` and `plan_user.md` — the
+  long templates) appear in the body
+
+Success response:
+
+```json
+{
+  "filename":    "report_user.md",
+  "path":        "/data/prompts/report_user.md",
+  "backup_path": "/data/prompts/report_user.2026-05-24T19-12.md",
+  "sha256_old":  "<hex>",
+  "sha256_new":  "<hex>",
+  "action":      "update",
+  "at":          "2026-05-24T19:12:03Z"
+}
+```
+
+Side effects on success: previous override (if any) preserved as a
+timestamped sibling, one JSON line appended to
+`{PROMPTS_PATH}/prompts.history.jsonl` (the audit log).
+
+### DELETE /api/mcp/v1/prompts/{filename}
+
+Removes the live override, restoring the baked-in default. No request body.
+Same gating and audit-log pattern; `404` when no override exists for the
+filename.
+
+```json
+{
+  "filename":    "report_user.md",
+  "path":        "/data/prompts/report_user.md",
+  "backup_path": "/data/prompts/report_user.2026-05-24T19-12.md",
+  "sha256_old":  "<hex>",
+  "action":      "reset",
+  "at":          "2026-05-24T19:12:03Z"
+}
+```
+
+The MCP server wraps these endpoints in a two-step `preview_prompt_change` →
+`update_prompt` flow with a single-use token bound to `(filename, sha256(body))`,
+plus a `reset_prompt` tool. See `mcp-server/README.md` → **Prompt-mutation tools**.
 
 ---
 

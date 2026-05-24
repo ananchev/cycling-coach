@@ -230,13 +230,33 @@ type mcpErrorResponse struct {
 type mcpHandlers struct {
 	db          *sql.DB
 	profilePath string
+	prompts     *reporting.PromptLoader // optional — required only by prompt write/reset
+	writeOpts   MCPWriteOptions
+}
+
+// MCPWriteOptions controls whether the prompt-write endpoints under
+// /api/mcp/v1/prompts are exposed and what filenames they will accept.
+//
+// Enabled=false (default) makes both write endpoints return 403 regardless of
+// Writable, so an operator who forgets the flag never accidentally exposes
+// writes. Writable=nil/empty (fail closed) is the documented baseline; the
+// single literal "all" is the convenience sentinel that opens every
+// registered template.
+type MCPWriteOptions struct {
+	Enabled  bool
+	Writable []string
 }
 
 // mountMCPRoutes registers all /api/mcp/v1/* routes on r.
 // When apiKey is non-empty, requests must carry "Authorization: Bearer <apiKey>".
 // Empty apiKey disables the check (local development).
-func mountMCPRoutes(r chi.Router, db *sql.DB, profilePath, apiKey string) {
-	h := &mcpHandlers{db: db, profilePath: profilePath}
+//
+// loader and writeOpts are needed only for the prompt write/reset endpoints —
+// passing a non-nil loader is sufficient to register the read tools too. When
+// writeOpts.Enabled is false the read-only API is unaffected; the write
+// handlers exist but are gated by the same middleware that returns 403.
+func mountMCPRoutes(r chi.Router, db *sql.DB, profilePath, apiKey string, loader *reporting.PromptLoader, writeOpts MCPWriteOptions) {
+	h := &mcpHandlers{db: db, profilePath: profilePath, prompts: loader, writeOpts: writeOpts}
 	r.Route("/api/mcp/v1", func(r chi.Router) {
 		r.Use(mcpBearerAuth(apiKey))
 		r.Get("/profile", h.profile)
@@ -249,6 +269,12 @@ func mountMCPRoutes(r chi.Router, db *sql.DB, profilePath, apiKey string) {
 		r.Get("/body-metrics", h.bodyMetrics)
 		r.Get("/reports", h.listReports)
 		r.Get("/reports/{id}", h.getReport)
+		// Prompt write/reset — gated independently of the read-only suite by
+		// MCP_PROMPT_WRITES_ENABLED + MCP_WRITABLE_PROMPTS. The gate is
+		// enforced inside the handler so existing read routes remain
+		// uncoupled.
+		r.Put("/prompts/{filename}", h.putPromptOverride)
+		r.Delete("/prompts/{filename}", h.deletePromptOverride)
 	})
 }
 
@@ -823,4 +849,136 @@ func writeMCPError(w http.ResponseWriter, statusCode int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(mcpErrorResponse{Error: msg})
+}
+
+// ── Prompt write/reset handlers ────────────────────────────────────────────────
+
+type mcpPutPromptRequest struct {
+	Body string `json:"body"`
+}
+
+type mcpPromptWriteResponse struct {
+	Filename   string `json:"filename"`
+	Path       string `json:"path"`
+	BackupPath string `json:"backup_path,omitempty"`
+	SHA256Old  string `json:"sha256_old,omitempty"`
+	SHA256New  string `json:"sha256_new,omitempty"`
+	Action     string `json:"action"`
+	At         string `json:"at"`
+}
+
+// writesPermitted is the first gate: writes-enabled flag must be true and the
+// filename must be on the allowlist (either present explicitly or covered by
+// the "all" sentinel). Returns an HTTP status + message ready for writeMCPError
+// when the request must be rejected, or (0, "") when it should proceed.
+func (h *mcpHandlers) writesPermitted(filename string) (int, string) {
+	if !h.writeOpts.Enabled {
+		return http.StatusForbidden, "prompt writes are disabled (set MCP_PROMPT_WRITES_ENABLED=true)"
+	}
+	if len(h.writeOpts.Writable) == 0 {
+		return http.StatusForbidden, "no templates in writable allowlist (set MCP_WRITABLE_PROMPTS=all or list filenames)"
+	}
+	if len(h.writeOpts.Writable) == 1 && h.writeOpts.Writable[0] == "all" {
+		return 0, ""
+	}
+	for _, f := range h.writeOpts.Writable {
+		if f == filename {
+			return 0, ""
+		}
+	}
+	return http.StatusForbidden, "filename not in writable allowlist (MCP_WRITABLE_PROMPTS): " + filename
+}
+
+// putPromptOverride accepts JSON {"body": "..."}, validates it against the
+// loader's anti-drift checks (length floor, required vars, no unknown vars,
+// required markers), backs up the current override if any, and writes the
+// new body. Returns 200 with the audit-log payload on success, 400 with the
+// validator's reasons on rejection, 403 when writes are disabled, 404 when
+// the filename isn't registered.
+func (h *mcpHandlers) putPromptOverride(w http.ResponseWriter, r *http.Request) {
+	if h.prompts == nil {
+		writeMCPError(w, http.StatusInternalServerError, "prompt loader not configured")
+		return
+	}
+	filename := chi.URLParam(r, "filename")
+	if !h.prompts.FilenameKnown(filename) {
+		writeMCPError(w, http.StatusNotFound, "unknown prompt template: "+filename)
+		return
+	}
+	if code, msg := h.writesPermitted(filename); code != 0 {
+		writeMCPError(w, code, msg)
+		return
+	}
+
+	var req mcpPutPromptRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeMCPError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	if req.Body == "" {
+		writeMCPError(w, http.StatusBadRequest, "missing required field: body")
+		return
+	}
+
+	res, err := h.prompts.WriteOverride(filename, req.Body)
+	if err != nil {
+		var ve *reporting.ValidationError
+		if errors.As(err, &ve) {
+			writeMCPError(w, http.StatusBadRequest, ve.Error())
+			return
+		}
+		slog.Error("mcp: putPromptOverride", "filename", filename, "err", err)
+		writeMCPError(w, http.StatusInternalServerError, "write override failed")
+		return
+	}
+	slog.Info("mcp: prompt override updated",
+		"filename", filename, "backup", res.BackupPath,
+		"sha256_old", res.SHA256Old, "sha256_new", res.SHA256New)
+	mcpWriteJSON(w, toPromptWriteResponse(res))
+}
+
+// deletePromptOverride removes the live override file (restoring the baked-in
+// default) after preserving its content as a timestamped backup. 404 when no
+// override exists for that filename, 403 when writes are disabled, 200 with
+// the audit payload on success.
+func (h *mcpHandlers) deletePromptOverride(w http.ResponseWriter, r *http.Request) {
+	if h.prompts == nil {
+		writeMCPError(w, http.StatusInternalServerError, "prompt loader not configured")
+		return
+	}
+	filename := chi.URLParam(r, "filename")
+	if !h.prompts.FilenameKnown(filename) {
+		writeMCPError(w, http.StatusNotFound, "unknown prompt template: "+filename)
+		return
+	}
+	if code, msg := h.writesPermitted(filename); code != 0 {
+		writeMCPError(w, code, msg)
+		return
+	}
+
+	res, err := h.prompts.ResetOverride(filename)
+	if err != nil {
+		if errors.Is(err, reporting.ErrOverrideNotPresent) {
+			writeMCPError(w, http.StatusNotFound, "no override file present for "+filename+" (already at default)")
+			return
+		}
+		slog.Error("mcp: deletePromptOverride", "filename", filename, "err", err)
+		writeMCPError(w, http.StatusInternalServerError, "reset override failed")
+		return
+	}
+	slog.Info("mcp: prompt override reset",
+		"filename", filename, "backup", res.BackupPath, "sha256_old", res.SHA256Old)
+	mcpWriteJSON(w, toPromptWriteResponse(res))
+}
+
+func toPromptWriteResponse(r *reporting.WriteResult) mcpPromptWriteResponse {
+	return mcpPromptWriteResponse{
+		Filename:   r.Filename,
+		Path:       r.Path,
+		BackupPath: r.BackupPath,
+		SHA256Old:  r.SHA256Old,
+		SHA256New:  r.SHA256New,
+		Action:     r.Action,
+		At:         r.At,
+	}
 }

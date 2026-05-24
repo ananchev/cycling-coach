@@ -478,3 +478,78 @@ Notes:
 
 **Fixtures**: `report-detail-normal.json`, `report-detail-notfound.json`
 
+---
+
+### 11. PUT /api/mcp/v1/prompts/{filename}  *(write — opt-in)*
+
+Writes (or overwrites) a prompt override file. Disabled by default; both
+`MCP_PROMPT_WRITES_ENABLED=true` and a matching entry in `MCP_WRITABLE_PROMPTS`
+(or the literal `all`) must be set on the app for any write to land.
+
+**Path**: `/api/mcp/v1/prompts/{filename}` where `{filename}` is one of the
+registered template filenames (`report_user.md`, `plan_user.md`,
+`progress_system.md`, `progress_user.md`, `profile_evolve_user.md`,
+`profile_patch_user.md`).
+
+**Request body** (`application/json`):
+
+```json
+{ "body": "<full markdown body of the proposed override>" }
+```
+
+**Validation** (server-side, runs before any file is touched):
+- length floor: trimmed body ≥ 200 characters
+- every variable declared for the template must appear as `{{name}}` at least once
+- any `{{name}}` whose name isn't in the declared list is rejected
+- required markers (set today for `report_user.md` and `plan_user.md`) must appear
+
+A failing write returns 400 with every reason concatenated in the `error`
+field — single round-trip diagnosis.
+
+**Response 200**:
+
+```json
+{
+  "filename":    "<string>",
+  "path":        "<absolute path of the live override file>",
+  "backup_path": "<absolute path of the timestamped backup; empty when no prior override existed>",
+  "sha256_old":  "<hex sha256 of the previous body; empty when no prior override existed>",
+  "sha256_new":  "<hex sha256 of the new body>",
+  "action":      "update",
+  "at":          "<RFC3339 timestamp>"
+}
+```
+
+**Response 400**: validation failed; `error` lists every reason.
+**Response 403**: writes disabled (`MCP_PROMPT_WRITES_ENABLED=false`) or the
+filename is not in `MCP_WRITABLE_PROMPTS`.
+**Response 404**: filename does not match any registered template.
+
+Side effects on success:
+- live file `{PROMPTS_PATH}/{filename}` updated.
+- previous body (if any) preserved as `{PROMPTS_PATH}/{basename}.YYYY-MM-DDTHH-MM.{ext}`.
+- one JSON line appended to `{PROMPTS_PATH}/prompts.history.jsonl` (audit log).
+
+---
+
+### 12. DELETE /api/mcp/v1/prompts/{filename}  *(write — opt-in)*
+
+Removes the live override file, restoring the baked-in default. Same gating
+and audit-log behaviour as PUT. No request body.
+
+**Response 200**:
+
+```json
+{
+  "filename":    "<string>",
+  "path":        "<absolute path that was removed>",
+  "backup_path": "<absolute path of the timestamped backup of the removed body>",
+  "sha256_old":  "<hex sha256 of the removed body>",
+  "action":      "reset",
+  "at":          "<RFC3339 timestamp>"
+}
+```
+
+**Response 403**: writes disabled or filename not in allowlist.
+**Response 404**: no override file present for the filename (already at default), or filename is not a registered template.
+

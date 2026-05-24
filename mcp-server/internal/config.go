@@ -24,6 +24,17 @@ type Config struct {
 	DefaultWindowDays     int
 	MaxRows              int
 	BlockContextMaxChars int
+	// PromptWritesEnabled gates registration of the three prompt-mutation
+	// tools (preview_prompt_change, update_prompt, reset_prompt). When false
+	// the tools are not registered at all, so claude.ai's connector cannot
+	// even toggle them on — the safest possible state. Defence-in-depth with
+	// the app-side MCP_PROMPT_WRITES_ENABLED toggle.
+	PromptWritesEnabled bool
+	// PromptPreviewTokenTTL is how long a token returned by
+	// preview_prompt_change remains valid for a subsequent update_prompt call.
+	// Five minutes by default — short enough that a stale plan can't surprise
+	// the operator, long enough for an interactive review/edit loop.
+	PromptPreviewTokenTTL time.Duration
 }
 
 // LoadConfig reads configuration from environment variables and returns a validated Config.
@@ -44,6 +55,8 @@ func LoadConfig() (*Config, error) {
 		DefaultWindowDays:     getEnvInt("MCP_DEFAULT_WINDOW_DAYS", 28),
 		MaxRows:              getEnvInt("MCP_MAX_ROWS", 200),
 		BlockContextMaxChars: getEnvInt("MCP_BLOCK_CONTEXT_MAX_CHARS", 60_000),
+		PromptWritesEnabled:   getEnvBool("MCP_PROMPT_WRITES_ENABLED"),
+		PromptPreviewTokenTTL: getEnvDuration("MCP_PROMPT_PREVIEW_TTL", 5*time.Minute),
 	}
 	if c.AppBaseURL == "" {
 		return nil, fmt.Errorf("MCP_APP_BASE_URL is required")
@@ -74,6 +87,18 @@ func getEnvDuration(key string, fallback time.Duration) time.Duration {
 		}
 	}
 	return fallback
+}
+
+// getEnvBool returns true for "1", "true", "yes" (case-insensitive). Anything
+// else — including unset — is false. Kept minimal because operators mis-set
+// boolean envs all the time and "silent false" is the safe default for a
+// write-enabling toggle.
+func getEnvBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
 }
 
 func getEnvCSV(key string) []string {

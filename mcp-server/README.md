@@ -48,6 +48,27 @@ Ten read-only tools back those conversations:
 All date-scoped tools accept optional `from` / `to` / `last_days`. Input schemas
 are defined in [`internal/server.go`](internal/server.go).
 
+### Prompt-mutation tools (opt-in, off by default)
+
+When `MCP_PROMPT_WRITES_ENABLED=true` three additional tools are registered.
+Each protected by defence-in-depth gates so an accidental write is hard to
+trigger: the toggle must be on **and** the app must allow the filename **and**
+the body must satisfy the loader's anti-drift checks. The flow is two-step —
+preview always runs before update so you see the diff in chat first.
+
+| Tool | What it does |
+|------|--------------|
+| `preview_prompt_change` | Read-only. Returns the currently-active body, the proposed body, validation errors (if any), and a single-use confirm token bound to `(filename, sha256(new_body))`. Token TTL is `MCP_PROMPT_PREVIEW_TTL` (5 min default). |
+| `update_prompt` | Destructive. Validates the confirm token (filename + body hash must still match), proxies the write to the app. The previous override is preserved as a timestamped backup and one line is appended to `prompts.history.jsonl`. |
+| `reset_prompt` | Destructive. Removes the live override file (restoring the baked-in default). The current body is preserved as a timestamped backup; the audit log records the reset. No confirm token — the backup chain is the safety net. |
+
+`update_prompt` and `reset_prompt` declare `destructiveHint: true` so the
+client surfaces them in chat as write operations the operator can reject. The
+write endpoints on the app are independently gated by
+`MCP_PROMPT_WRITES_ENABLED` + `MCP_WRITABLE_PROMPTS`; if either is missing
+on the app the tool call returns the app's reason ("writes are disabled" /
+"filename not in writable allowlist") without persisting anything.
+
 ## Prompt templates
 
 Four guided starting points for common conversations:
@@ -85,6 +106,8 @@ one. A ready-to-edit template lives in [`.env.example`](.env.example).
 | `MCP_DEFAULT_WINDOW_DAYS` | `28` | Default lookback window when a tool gets no date range |
 | `MCP_MAX_ROWS` | `200` | Hard row cap on list tool results |
 | `MCP_BLOCK_CONTEXT_MAX_CHARS` | `60000` | Character cap on `get_training_block_context` markdown |
+| `MCP_PROMPT_WRITES_ENABLED` | `false` | Registers `preview_prompt_change`, `update_prompt`, and `reset_prompt`. When false the tools are not registered at all (claude.ai can't even toggle them on). |
+| `MCP_PROMPT_PREVIEW_TTL` | `5m` | How long a `preview_prompt_change` token stays valid for the matching `update_prompt` call. |
 
 ### App connectivity (production)
 

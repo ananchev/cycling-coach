@@ -135,6 +135,8 @@ The MCP server is a separate process with its own entrypoint (`mcp-server/cmd/se
 - `FIT_FILES_PATH`
 - `ATHLETE_PROFILE_PATH`
 - `MCP_API_KEY` — when non-empty, every `/api/mcp/v1/*` request must carry `Authorization: Bearer <MCP_API_KEY>`; empty disables the check (local dev). Defence-in-depth behind Cloudflare mTLS.
+- `MCP_PROMPT_WRITES_ENABLED` — when `true`, the two prompt-mutation endpoints under `/api/mcp/v1/prompts/{filename}` are exposed. Default `false` (writes return 403).
+- `MCP_WRITABLE_PROMPTS` — comma-separated allowlist of override filenames the write endpoints accept. Empty/unset means **no writes are accepted** even with `MCP_PROMPT_WRITES_ENABLED=true` (fail closed). The single literal value `all` is a convenience sentinel that opens every registered template.
 - `WYZE_SIDECAR_URL`
 - `WYZE_EMAIL`
 - `WYZE_PASSWORD`
@@ -224,6 +226,20 @@ Anthropic model per capability is configurable via env vars: `ANTHROPIC_MODEL` i
 
 `testdata/prompts/` (git-ignored) holds dump-of-defaults starter copies — useful as a base for editing overrides locally.
 
+**Mutating prompts via MCP.** The MCP server can expose a two-step write flow when both gates are set:
+
+- `MCP_PROMPT_WRITES_ENABLED=true` on the MCP server registers three additional tools: `preview_prompt_change`, `update_prompt`, `reset_prompt`. Without this flag, claude.ai's connector never sees them.
+- `MCP_PROMPT_WRITES_ENABLED=true` + `MCP_WRITABLE_PROMPTS=…` on the app exposes `PUT/DELETE /api/mcp/v1/prompts/{filename}`. `MCP_WRITABLE_PROMPTS` is a comma list of override filenames; the literal value `all` opens every template.
+
+Defence-in-depth gates that fire on every write:
+
+1. MCP server only registers the tools when its own toggle is on.
+2. App rejects with 403 when its toggle is off, *and* when the filename isn't in the allowlist (empty allowlist = fail closed).
+3. `preview_prompt_change` returns a single-use token bound to `(filename, sha256(new_body))`; `update_prompt` requires it. A stale plan can't substitute different content between preview and write.
+4. The loader's `ValidateOverrideBody` runs on every write: length floor (≥ 200 chars), every declared `{{var}}` must appear, unknown `{{var}}` rejected, required markers (set for `report_user` and `plan_user` — the long templates) must appear. Same checks run client-side during preview for fast feedback.
+5. Every write/reset auto-creates a timestamped backup sibling and appends a JSON line to `<PROMPTS_PATH>/prompts.history.jsonl` (timestamp, filename, sha256 old + new, backup path, action).
+6. `update_prompt` and `reset_prompt` declare `destructiveHint: true` so claude.ai surfaces them in chat as write operations the user can reject before they execute.
+
 ## Current Telegram Behavior
 
 Implemented inbound commands:
@@ -293,6 +309,11 @@ Read-only MCP API (registered by `mountMCPRoutes`, all `GET`, Bearer-gated by `M
 - `/api/mcp/v1/body-metrics`
 - `/api/mcp/v1/reports`
 - `/api/mcp/v1/reports/{id}`
+
+Prompt-mutation MCP API (registered by the same `mountMCPRoutes`, Bearer-gated by `MCP_API_KEY`, additionally gated by `MCP_PROMPT_WRITES_ENABLED` + `MCP_WRITABLE_PROMPTS`):
+
+- `PUT /api/mcp/v1/prompts/{filename}` — body `{"body": "..."}`. Runs the loader's validator (length floor, required vars present, no unknown vars, required markers for the long templates). Backs the previous override up to `<file>.YYYY-MM-DDTHH-MM.md` before writing. Appends one JSON line to `prompts.history.jsonl` in the same directory.
+- `DELETE /api/mcp/v1/prompts/{filename}` — removes the live override, restoring the baked-in default. Same backup + audit-log pattern. Returns 404 when no override exists.
 
 Not implemented despite older docs:
 

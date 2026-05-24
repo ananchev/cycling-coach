@@ -1,6 +1,7 @@
 package reporting
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,6 +158,60 @@ func TestClaudeProvider_ModelFor_PerCapability(t *testing.T) {
 		if got := p.ModelFor(c.cap); got != c.want {
 			t.Errorf("ModelFor(%s) = %q, want %q", c.cap, got, c.want)
 		}
+	}
+}
+
+func TestValidateOverrideBody_AcceptsCanonicalDefault(t *testing.T) {
+	l := NewPromptLoader("")
+	for _, def := range builtinPromptDefs() {
+		if err := l.ValidateOverrideBody(def.Filename, def.Default); err != nil {
+			t.Errorf("default body for %s rejected: %v", def.Filename, err)
+		}
+	}
+}
+
+func TestValidateOverrideBody_RejectsAllFailureModesAtOnce(t *testing.T) {
+	l := NewPromptLoader("")
+	// Hits every check: too short, missing required vars, unknown var,
+	// missing required markers.
+	err := l.ValidateOverrideBody("report_user.md", "short {{ghost}}")
+	if err == nil {
+		t.Fatal("expected validation error")
+	}
+	var ve *ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("err type = %T, want *ValidationError", err)
+	}
+	for _, want := range []string{"too short", "missing required variables", "unknown variables", "missing required marker"} {
+		matched := false
+		for _, r := range ve.Reasons {
+			if strings.Contains(r, want) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Errorf("reasons %v missing %q", ve.Reasons, want)
+		}
+	}
+}
+
+func TestValidateOverrideBody_UnknownFilename(t *testing.T) {
+	l := NewPromptLoader("")
+	err := l.ValidateOverrideBody("not-a-template.md", strings.Repeat("x", 1000))
+	if err == nil {
+		t.Fatal("expected error for unknown filename")
+	}
+}
+
+func TestWriteOverride_ValidationStopsWrite(t *testing.T) {
+	dir := t.TempDir()
+	l := NewPromptLoader(dir)
+	if _, err := l.WriteOverride("report_user.md", "no good"); err == nil {
+		t.Fatal("expected validation error, got nil")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "report_user.md")); !os.IsNotExist(err) {
+		t.Errorf("file should not exist after rejected write, got err=%v", err)
 	}
 }
 

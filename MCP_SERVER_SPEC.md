@@ -466,6 +466,42 @@ Opens: physiology explanation of the specific ride.
 
 ---
 
+## 7a. Prompt-Mutation Tools (opt-in)
+
+When `MCP_PROMPT_WRITES_ENABLED=true` the server registers three additional
+tools. They share a two-step preview→update flow plus a one-shot reset.
+Defence-in-depth lives at four layers — the tool isn't even registered when
+the toggle is off, the app independently gates writes with
+`MCP_PROMPT_WRITES_ENABLED` + `MCP_WRITABLE_PROMPTS`, the preview token binds
+filename + body hash, and the loader's validator (length floor, declared vars
+present, no unknown vars, required markers for the long templates) runs on
+every write.
+
+**`preview_prompt_change`** — read-only.
+Params: `filename`, `new_body`.
+Returns: current body (from `GET /api/prompts`), proposed body, sha256, any
+validation errors, single-use confirm token + expiry. Token TTL =
+`MCP_PROMPT_PREVIEW_TTL` (default 5m). Annotations:
+`readOnlyHint:true`, `idempotentHint:true`.
+
+**`update_prompt`** — destructive.
+Params: `filename`, `new_body`, `confirm_token`.
+Validates the token (filename + sha256(new_body) must match the value that
+was issued, and the token must not be expired or already consumed), then
+proxies `PUT /api/mcp/v1/prompts/{filename}` with `{"body": new_body}`. The
+app re-runs validation server-side and refuses anything that doesn't pass.
+Annotations: `destructiveHint:true`, `idempotentHint:true`, `readOnlyHint:false`.
+
+**`reset_prompt`** — destructive.
+Params: `filename`.
+Proxies `DELETE /api/mcp/v1/prompts/{filename}`. No confirm token — the
+backup chain preserves history. Annotations: `destructiveHint:true`,
+`idempotentHint:true`, `readOnlyHint:false`.
+
+App-side endpoint contract: `mcp-server/contract/api.md` §11–12.
+
+---
+
 ## 8. Excluded Data
 
 The following must **never** appear in any tool output, prompt content, or app

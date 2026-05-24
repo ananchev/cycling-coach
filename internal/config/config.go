@@ -1,6 +1,9 @@
 package config
 
-import "os"
+import (
+	"os"
+	"strings"
+)
 
 // Config holds all runtime configuration loaded from environment variables.
 type Config struct {
@@ -44,6 +47,19 @@ type Config struct {
 	// "Authorization: Bearer <MCPAPIKey>" (defence-in-depth behind Cloudflare mTLS).
 	MCPAPIKey string
 
+	// MCPPromptWritesEnabled gates the two prompt-write endpoints under
+	// /api/mcp/v1/prompts. False (default) means the write endpoints return
+	// 403 regardless of MCPWritablePrompts. Defence-in-depth with the
+	// MCP server's own MCP_PROMPT_WRITES_ENABLED toggle.
+	MCPPromptWritesEnabled bool
+
+	// MCPWritablePrompts is the allowlist of override filenames the write
+	// endpoints will accept. Empty/unset means no writes are permitted even
+	// when MCPPromptWritesEnabled is true (fail closed). The single literal
+	// value "all" is a convenience sentinel that opens every registered
+	// template; otherwise this is a comma-separated list of filenames.
+	MCPWritablePrompts []string
+
 	// Scheduler cron expressions (empty = disabled)
 	CronSync          string // Wahoo sync, e.g. "0 */4 * * *"
 	CronFITProcessing string // FIT file processing, e.g. "*/15 * * * *"
@@ -78,7 +94,9 @@ func Load() (*Config, error) {
 		AthleteProfilePath: envOrDefault("ATHLETE_PROFILE_PATH", "/data/athlete-profile.md"),
 		PromptsPath:        envOrDefault("PROMPTS_PATH", "/data/prompts"),
 
-		MCPAPIKey: os.Getenv("MCP_API_KEY"),
+		MCPAPIKey:              os.Getenv("MCP_API_KEY"),
+		MCPPromptWritesEnabled: envBool("MCP_PROMPT_WRITES_ENABLED"),
+		MCPWritablePrompts:     splitCSV(os.Getenv("MCP_WRITABLE_PROMPTS")),
 
 		CronSync:          os.Getenv("CRON_SYNC"),
 		CronFITProcessing: os.Getenv("CRON_FIT_PROCESSING"),
@@ -92,4 +110,33 @@ func envOrDefault(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// envBool treats "1", "true", "yes" (case-insensitive) as true. Anything else
+// (including unset) is false. Kept minimal — no error path because operators
+// fat-finger this all the time and silent-false is the safe default for a
+// write-enabling toggle.
+func envBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes":
+		return true
+	}
+	return false
+}
+
+// splitCSV trims and splits a comma-separated env value into individual entries.
+// Returns nil for an empty input so callers can distinguish "explicitly empty"
+// (fail-closed allowlist) from "set with values".
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if v := strings.TrimSpace(p); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }

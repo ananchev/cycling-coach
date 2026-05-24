@@ -1,6 +1,8 @@
 package internal
 
 import (
+	"context"
+
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -19,9 +21,48 @@ func NewServer(cfg *Config, client *AppClient) *mcp.Server {
 	})
 
 	registerTools(s, client)
+	if cfg.PromptWritesEnabled {
+		registerPromptWriteTools(s, client, newPromptTokenStore(cfg.PromptPreviewTokenTTL))
+	}
 	registerPrompts(s)
 	return s
 }
+
+// registerPromptWriteTools wires the preview / update / reset tools used to
+// mutate prompt overrides via MCP. Only called when the server is configured
+// with MCP_PROMPT_WRITES_ENABLED=true so claude.ai's connector cannot toggle
+// them on at all when the operator hasn't opted in. tool annotations carry
+// destructiveHint/idempotentHint/readOnlyHint so the client surfaces these
+// as write operations and prompts the user before execution.
+func registerPromptWriteTools(s *mcp.Server, client *AppClient, store *promptTokenStore) {
+	addTool(s, client, &mcp.Tool{
+		Name:        "preview_prompt_change",
+		Description: "Step 1 of the two-step prompt update flow. Returns the currently-active body, the proposed body, any validation errors, and a short-lived confirm token. Call this first so the operator can review the diff before any write happens. Read-only — no file is touched.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, func(ctx context.Context, c *AppClient, in previewPromptInput) (*mcp.CallToolResult, any, error) {
+		return toolPreviewPromptChange(ctx, c, store, in)
+	})
+
+	addTool(s, client, &mcp.Tool{
+		Name:        "update_prompt",
+		Description: "Step 2 of the two-step flow. Writes the proposed body to the override file after validating the confirm_token returned by preview_prompt_change. The token is bound to the exact filename + body hash so a stale plan cannot substitute different content. The previous override is preserved as a timestamped backup.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptrBool(true), IdempotentHint: true, ReadOnlyHint: false},
+	}, func(ctx context.Context, c *AppClient, in updatePromptInput) (*mcp.CallToolResult, any, error) {
+		return toolUpdatePrompt(ctx, c, store, in)
+	})
+
+	addTool(s, client, &mcp.Tool{
+		Name:        "reset_prompt",
+		Description: "Removes the live override file for filename, restoring the baked-in default. The current override body is preserved as a timestamped backup so the change is fully recoverable. No confirm token required — the backup chain is the safety net.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptrBool(true), IdempotentHint: true, ReadOnlyHint: false},
+	}, func(ctx context.Context, c *AppClient, in resetPromptInput) (*mcp.CallToolResult, any, error) {
+		return toolResetPrompt(ctx, c, in)
+	})
+}
+
+// ptrBool is a tiny helper to take the address of a bool literal so the MCP
+// SDK's optional-bool fields can be set inline.
+func ptrBool(b bool) *bool { return &b }
 
 // ── Tool input types (§6) ─────────────────────────────────────────────────────
 // All optional fields use pointer types so the SDK schema marks them as not required.

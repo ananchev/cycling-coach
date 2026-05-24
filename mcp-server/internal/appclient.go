@@ -1,8 +1,10 @@
 package internal
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -85,12 +87,40 @@ func (e *AppError) Error() string {
 // Non-2xx responses are returned as *AppError. Network or context errors are
 // wrapped and returned as-is.
 func (c *AppClient) Get(ctx context.Context, path string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	return c.do(ctx, http.MethodGet, path, nil)
+}
+
+// Put performs PUT <baseURL><path> with the given JSON body and returns the
+// response body on success. Used by the prompt write/reset tools. Same error
+// mapping as Get — non-2xx responses become *AppError so MapAppError can
+// translate them to a structured tool error.
+func (c *AppClient) Put(ctx context.Context, path string, jsonBody []byte) ([]byte, error) {
+	return c.do(ctx, http.MethodPut, path, jsonBody)
+}
+
+// Delete performs DELETE <baseURL><path> with no request body and returns the
+// response body on success.
+func (c *AppClient) Delete(ctx context.Context, path string) ([]byte, error) {
+	return c.do(ctx, http.MethodDelete, path, nil)
+}
+
+// do is the shared method/body codepath behind Get/Put/Delete. Extracted so
+// each verb's wrapper stays a one-liner and the auth + status + read logic
+// only lives in one place.
+func (c *AppClient) do(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
 		return nil, fmt.Errorf("appclient: build request: %w", err)
 	}
 	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -98,29 +128,57 @@ func (c *AppClient) Get(ctx context.Context, path string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("appclient: read body: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &AppError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+		return nil, &AppError{StatusCode: resp.StatusCode, Body: strings.TrimSpace(string(respBody))}
 	}
-	return body, nil
+	return respBody, nil
 }
 
-// MapAppError converts a Get error into a structured MCP tool error result.
+// MapAppError converts a request error into a structured MCP tool error.
 //
 // Mapping:
-//   - *AppError with 404   → not-found tool error
-//   - *AppError with other → app-unavailable tool error (status code included)
-//   - network/context error → app-unavailable tool error
+//   - *AppError with 400      → ToolError carrying the app's reason (validation
+//                               failures from the write endpoints land here so
+//                               Claude can show the operator which checks failed)
+//   - *AppError with 403      → ToolError carrying the app's reason (writes
+//                               disabled / filename not in allowlist)
+//   - *AppError with 404      → NotFoundError
+//   - *AppError other 4xx/5xx → AppUnavailableError with the status code
+//   - network/context error   → AppUnavailableError wrapping the raw error
 func MapAppError(err error) (*mcp.CallToolResult, any, error) {
 	var appErr *AppError
 	if errors.As(err, &appErr) {
-		if appErr.StatusCode == http.StatusNotFound {
+		switch appErr.StatusCode {
+		case http.StatusBadRequest, http.StatusForbidden:
+			return ToolError(extractErrorMessage(appErr.Body))
+		case http.StatusNotFound:
 			return NotFoundError("resource")
 		}
 		return AppUnavailableError(fmt.Errorf("HTTP %d", appErr.StatusCode))
 	}
 	return AppUnavailableError(err)
+}
+
+// extractErrorMessage pulls the app's {"error":"..."} payload back out as a
+// plain string for the tool error message. Falls back to the raw body when
+// the response isn't the expected JSON shape so we never lose context.
+func extractErrorMessage(body string) string {
+	type errResp struct {
+		Error string `json:"error"`
+	}
+	body = strings.TrimSpace(body)
+	if strings.HasPrefix(body, "{") {
+		var e errResp
+		if err := json.Unmarshal([]byte(body), &e); err == nil && e.Error != "" {
+			return e.Error
+		}
+	}
+	if body == "" {
+		return "request rejected by app"
+	}
+	return body
 }

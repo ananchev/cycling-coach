@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"cycling-coach/internal/reporting"
 	"cycling-coach/internal/storage"
 )
 
@@ -277,7 +278,7 @@ func TestMCPEndpoints_BadParams_Return400(t *testing.T) {
 func TestMCPRoutes_AllMounted(t *testing.T) {
 	store := openMCPTestDB(t)
 	r := chi.NewRouter()
-	mountMCPRoutes(r, store.DB(), mcpTestProfilePath, "")
+	mountMCPRoutes(r, store.DB(), mcpTestProfilePath, "", reporting.NewPromptLoader(""), MCPWriteOptions{})
 
 	paths := []string{
 		"/api/mcp/v1/profile",

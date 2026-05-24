@@ -67,7 +67,12 @@ func NewRouter(cfg *config.Config, db *sql.DB, auth *wahoo.AuthHandler, syncer *
 	r.Get("/api/logs/stream", logStreamHandler(logs))
 
 	// MCP read-only API — authenticated via mTLS at the edge (see MCP_SERVER_SPEC.md).
-	mountMCPRoutes(r, db, cfg.AthleteProfilePath, cfg.MCPAPIKey)
+	// The write/reset endpoints under /api/mcp/v1/prompts/{filename} are gated
+	// by MCP_PROMPT_WRITES_ENABLED + MCP_WRITABLE_PROMPTS (see internal/web/mcp.go).
+	mountMCPRoutes(r, db, cfg.AthleteProfilePath, cfg.MCPAPIKey, orch.PromptLoader(), MCPWriteOptions{
+		Enabled:  cfg.MCPPromptWritesEnabled,
+		Writable: cfg.MCPWritablePrompts,
+	})
 
 	return r
 }

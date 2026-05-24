@@ -22,6 +22,15 @@ func builtinPromptDefs() []promptDef {
 				"body_metrics_block", "notes_block",
 				"prior_plan_block", "output_format_block",
 			},
+			// Load-bearing markers — a rewrite that drops these silently
+			// breaks coaching quality: the calendar anchors weekday names,
+			// the rides block is the structured-data backbone, and the
+			// output_format block is the JSON contract Claude must follow.
+			RequiredMarkers: []string{
+				"## Exact calendar for this period",
+				"{{rides_block}}",
+				"{{output_format_block}}",
+			},
 			Default: defaultReportUserPrompt,
 		},
 		{
@@ -34,6 +43,11 @@ func builtinPromptDefs() []promptDef {
 				"body_metrics_block", "notes_block",
 				"preceding_reports_block", "user_prompt_block",
 				"output_format_block",
+			},
+			RequiredMarkers: []string{
+				"## Exact calendar for this period",
+				"{{rides_block}}",
+				"{{output_format_block}}",
 			},
 			Default: defaultPlanUserPrompt,
 		},
