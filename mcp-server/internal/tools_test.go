@@ -9,9 +9,23 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// pinNow fixes nowFn to a known UTC instant for the duration of the test, so
+// the date arithmetic in setDateRange / tomorrowISO is deterministic.
+func pinNow(t *testing.T, iso string) {
+	t.Helper()
+	parsed, err := time.Parse("2006-01-02", iso)
+	if err != nil {
+		t.Fatalf("pinNow: %v", err)
+	}
+	prev := nowFn
+	nowFn = func() time.Time { return parsed }
+	t.Cleanup(func() { nowFn = prev })
+}
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -76,6 +90,7 @@ func mockApp(t *testing.T, status int, body string) (*AppClient, *capture) {
 
 func TestTools_PathAndQuery(t *testing.T) {
 	const okBody = `{"ok":true}`
+	pinNow(t, "2026-05-24")
 
 	cases := []struct {
 		name      string
@@ -116,7 +131,7 @@ func TestTools_PathAndQuery(t *testing.T) {
 			func(ctx context.Context, cl *AppClient) (*mcp.CallToolResult, any, error) {
 				return toolGetProgress(ctx, cl, progressInput{From: sp("2026-03-01"), AerobicOnlyEF: bp(false)})
 			},
-			"/api/mcp/v1/progress", url.Values{"from": {"2026-03-01"}, "aerobic_only_ef": {"false"}},
+			"/api/mcp/v1/progress", url.Values{"from": {"2026-03-01"}, "to": {"2026-05-25"}, "aerobic_only_ef": {"false"}},
 		},
 		{
 			"list_workouts",
@@ -143,14 +158,14 @@ func TestTools_PathAndQuery(t *testing.T) {
 				})
 			},
 			"/api/mcp/v1/notes",
-			url.Values{"last_days": {"7"}, "type": {"ride"}, "workout_id": {"5"}, "query": {"legs"}, "limit": {"10"}},
+			url.Values{"from": {"2026-05-17"}, "to": {"2026-05-25"}, "type": {"ride"}, "workout_id": {"5"}, "query": {"legs"}, "limit": {"10"}},
 		},
 		{
 			"get_body_metrics",
 			func(ctx context.Context, cl *AppClient) (*mcp.CallToolResult, any, error) {
 				return toolGetBodyMetrics(ctx, cl, windowInput{LastDays: ip(14), Limit: ip(50)})
 			},
-			"/api/mcp/v1/body-metrics", url.Values{"last_days": {"14"}, "limit": {"50"}},
+			"/api/mcp/v1/body-metrics", url.Values{"from": {"2026-05-10"}, "to": {"2026-05-25"}, "limit": {"50"}},
 		},
 		{
 			"list_reports",
@@ -200,6 +215,43 @@ func TestTools_PathAndQuery(t *testing.T) {
 			}
 			if !sameQuery(cap.query, tc.wantQuery) {
 				t.Errorf("query = %v, want %v", cap.query, tc.wantQuery)
+			}
+		})
+	}
+}
+
+// TestSetDateRange_IncludesToday locks in the Bug-1 fix: every shape of
+// caller input must end up forwarding `to = today+1` so the app's
+// `started_at <= to` filter does not silently drop today's records.
+func TestSetDateRange_IncludesToday(t *testing.T) {
+	pinNow(t, "2026-05-24")
+	const tomorrow = "2026-05-25"
+
+	cases := []struct {
+		name     string
+		from, to *string
+		lastDays *int
+		want     url.Values
+	}{
+		{"last_days_translates_locally", nil, nil, ip(7),
+			url.Values{"from": {"2026-05-17"}, "to": {tomorrow}}},
+		{"from_only_defaults_to_to_tomorrow", sp("2026-01-01"), nil, nil,
+			url.Values{"from": {"2026-01-01"}, "to": {tomorrow}}},
+		{"explicit_from_to_passes_through", sp("2026-01-01"), sp("2026-02-01"), nil,
+			url.Values{"from": {"2026-01-01"}, "to": {"2026-02-01"}}},
+		{"last_days_with_explicit_to_keeps_to", nil, sp("2026-04-01"), ip(7),
+			url.Values{"from": {"2026-05-17"}, "to": {"2026-04-01"}}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := url.Values{}
+			setDateRange(q, tc.from, tc.to, tc.lastDays)
+			if !sameQuery(q, tc.want) {
+				t.Errorf("query = %v, want %v", q, tc.want)
+			}
+			if _, exists := q["last_days"]; exists {
+				t.Errorf("last_days must not be forwarded to the app, got %v", q["last_days"])
 			}
 		})
 	}

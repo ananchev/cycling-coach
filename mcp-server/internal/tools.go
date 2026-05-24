@@ -5,9 +5,30 @@ import (
 	"encoding/json"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// nowFn returns the current time; overridable in tests.
+var nowFn = func() time.Time { return time.Now().UTC() }
+
+// tomorrowISO returns tomorrow's date in YYYY-MM-DD (UTC). It's used as the
+// `to` boundary so today's data is included: the app's SQL filter is
+// `started_at <= to` parsed as midnight UTC, so to=today excludes anything
+// that started after midnight today.
+func tomorrowISO() string {
+	t := nowFn()
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).
+		AddDate(0, 0, 1).Format("2006-01-02")
+}
+
+// fromDaysAgoISO returns (today - n) in YYYY-MM-DD (UTC).
+func fromDaysAgoISO(n int) string {
+	t := nowFn()
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC).
+		AddDate(0, 0, -n).Format("2006-01-02")
+}
 
 // This file implements the 10 read-only tools (§6). Each tool is a thin proxy:
 // it builds the app path + query from typed input, calls AppClient.Get, and
@@ -30,15 +51,30 @@ func proxyGet(ctx context.Context, client *AppClient, path string) (*mcp.CallToo
 	return toolResult(body)
 }
 
+// setDateRange writes from/to query params, ensuring today's data is included.
+//
+// The app's date filter is inclusive on both bounds against a midnight-UTC `to`,
+// so `to=today` excludes any record that started after midnight UTC today.
+// To dodge that, we always send `to = today + 1` when the caller didn't pin it,
+// and translate `last_days` locally (instead of forwarding it) so we can apply
+// the same shift.
 func setDateRange(q url.Values, from, to *string, lastDays *int) {
-	if from != nil {
+	switch {
+	case lastDays != nil && *lastDays > 0:
+		q.Set("from", fromDaysAgoISO(*lastDays))
+		if to != nil {
+			q.Set("to", *to)
+		} else {
+			q.Set("to", tomorrowISO())
+		}
+	case from != nil && to != nil:
 		q.Set("from", *from)
-	}
-	if to != nil {
 		q.Set("to", *to)
-	}
-	if lastDays != nil {
-		q.Set("last_days", strconv.Itoa(*lastDays))
+	case from != nil:
+		q.Set("from", *from)
+		q.Set("to", tomorrowISO())
+	case to != nil:
+		q.Set("to", *to)
 	}
 }
 
@@ -75,6 +111,9 @@ func toolGetProgress(ctx context.Context, client *AppClient, in progressInput) (
 	if in.From != nil {
 		q.Set("from", *in.From)
 	}
+	// Always send to=tomorrow so today's workouts feed into the snapshot
+	// (see setDateRange comment for the same boundary issue).
+	q.Set("to", tomorrowISO())
 	if in.AerobicOnlyEF != nil {
 		q.Set("aerobic_only_ef", strconv.FormatBool(*in.AerobicOnlyEF))
 	}
