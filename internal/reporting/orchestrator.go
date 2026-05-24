@@ -17,6 +17,7 @@ type Orchestrator struct {
 	db          *sql.DB
 	profilePath string
 	provider    Provider
+	prompts     *PromptLoader // nil → use defaultPromptLoader
 }
 
 // CloseBlockResult is the combined output of closing a completed block and generating the next plan.
@@ -32,12 +33,45 @@ type CloseBlockResult struct {
 }
 
 // NewOrchestrator creates an Orchestrator with the given dependencies.
+// The prompt loader is sourced from defaultPromptLoader at call time; main.go
+// calls SetDefaultPromptLoader during startup so the override-aware loader is
+// active before any orchestrator method runs. Tests can attach a custom
+// loader via WithPromptLoader.
 func NewOrchestrator(db *sql.DB, profilePath string, provider Provider) *Orchestrator {
 	return &Orchestrator{
 		db:          db,
 		profilePath: profilePath,
 		provider:    provider,
 	}
+}
+
+// WithPromptLoader attaches a specific loader to this orchestrator, overriding
+// the package default. Mainly useful in tests.
+func (o *Orchestrator) WithPromptLoader(loader *PromptLoader) *Orchestrator {
+	o.prompts = loader
+	return o
+}
+
+// promptLoader returns the effective loader (instance-attached or package default).
+func (o *Orchestrator) promptLoader() *PromptLoader {
+	if o.prompts != nil {
+		return o.prompts
+	}
+	return defaultPromptLoader
+}
+
+// PromptLoader returns the loader the orchestrator uses, for admin/inspection
+// endpoints. Always non-nil.
+func (o *Orchestrator) PromptLoader() *PromptLoader { return o.promptLoader() }
+
+// ModelFor reports which Anthropic model the orchestrator's provider will
+// invoke for the given capability. Returns "" when the provider is not a
+// *ClaudeProvider (e.g. tests using a stub).
+func (o *Orchestrator) ModelFor(cap Capability) string {
+	if cp, ok := o.provider.(*ClaudeProvider); ok {
+		return cp.ModelFor(cap)
+	}
+	return ""
 }
 
 // EvolveProfile regenerates the athlete profile using the last lastN weekly reports.
@@ -48,7 +82,7 @@ func (o *Orchestrator) EvolveProfile(ctx context.Context, lastN int) (*EvolvePro
 	if !ok {
 		return nil, fmt.Errorf("reporting.Orchestrator.EvolveProfile: provider does not support raw calls (not a *ClaudeProvider)")
 	}
-	return EvolveProfile(ctx, o.db, o.profilePath, cp, lastN)
+	return EvolveProfile(ctx, o.db, o.profilePath, cp, o.promptLoader(), lastN)
 }
 
 // Generate runs the full report pipeline for the given type and week window.
@@ -68,7 +102,7 @@ func (o *Orchestrator) Generate(ctx context.Context, reportType storage.ReportTy
 	input.UserPrompt = userPrompt
 	input.PrecedingReports = precedingReports
 	systemPrompt := input.AthleteProfile
-	userPromptText := BuildPrompt(input)
+	userPromptText := BuildPromptWith(o.promptLoader(), input)
 
 	slog.Info("reporting: assembled input", "rides", len(input.Rides), "notes", len(input.Notes))
 
@@ -163,7 +197,7 @@ func (o *Orchestrator) GenerateCloseBlock(ctx context.Context, blockEnd time.Tim
 				narrative = *report.NarrativeText
 			}
 			weekMetrics := ComputeWeekMetrics(reportInput)
-			patchResult, patchErr := PatchProfile(ctx, o.profilePath, cp, narrative, weekMetrics)
+			patchResult, patchErr := PatchProfile(ctx, o.profilePath, cp, o.promptLoader(), narrative, weekMetrics)
 			if patchErr != nil {
 				slog.Warn("reporting: profile patch failed (non-fatal, continuing with plan)", "err", patchErr)
 			} else {

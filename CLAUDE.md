@@ -123,6 +123,12 @@ The MCP server is a separate process with its own entrypoint (`mcp-server/cmd/se
 - `TELEGRAM_CHAT_ID`
 - `ANTHROPIC_API_KEY`
 - `ANTHROPIC_MODEL` (defaults to `claude-sonnet-4-20250514`)
+- `ANTHROPIC_MODEL_REPORT` — optional per-capability override for the weekly report Claude call
+- `ANTHROPIC_MODEL_PLAN` — optional per-capability override for the weekly plan Claude call
+- `ANTHROPIC_MODEL_PROGRESS` — optional per-capability override for the progress interpretation call
+- `ANTHROPIC_MODEL_PROFILE_EVOLVE` — optional per-capability override for the profile evolution call
+- `ANTHROPIC_MODEL_PROFILE_PATCH` — optional per-capability override for the per-block profile patch call
+- `PROMPTS_PATH` (defaults to `/data/prompts`) — directory scanned for prompt template overrides (see "Current Prompt Templating" below)
 - `SERVER_ADDR`
 - `BASE_URL`
 - `DATABASE_PATH`
@@ -197,6 +203,27 @@ Important limitation: the code does not currently parse the markdown back into `
 - the background goroutine uses a detached `context.Background()` with a 15-minute timeout so client disconnect does not cancel the in-flight Anthropic call
 - a single-flight guard returns `409 Conflict` when a close-block run is already in progress; progress and final result are logged via slog and visible in the live Logs tab
 
+## Current Prompt Templating
+
+Five Claude capabilities each own one or two templates with baked-in default bodies. An override file with the matching name under `PROMPTS_PATH` (default `/data/prompts`) replaces the default body for that slot; the loader stays in-memory and is re-read on demand via `POST /api/prompts/reload` (also available as the **Prompts** admin tab's "Reload from disk" button).
+
+| Capability        | Slot   | Filename                  | Variables (pre-rendered by Go) |
+|-------------------|--------|---------------------------|--------------------------------|
+| `report`          | user   | `report_user.md`          | `period_from`, `period_to`, `period_calendar`, `rides_block`, `body_metrics_block`, `notes_block`, `prior_plan_block`, `output_format_block` |
+| `plan`            | user   | `plan_user.md`            | `period_from`, `period_to`, `period_calendar`, `rides_block`, `body_metrics_block`, `notes_block`, `preceding_reports_block`, `user_prompt_block`, `output_format_block` |
+| `progress`        | system | `progress_system.md`      | — |
+| `progress`        | user   | `progress_user.md`        | `athlete_profile`, `kpi_data` |
+| `profile_evolve`  | user   | `profile_evolve_user.md`  | `n`, `current_profile`, `reports_section` |
+| `profile_patch`   | user   | `profile_patch_user.md`   | `current_profile`, `report_narrative`, `week_ending`, `total_tss`, `key_session`, `avg_drift` |
+
+Substitution is simple `{{var}}` (whitespace inside the braces is tolerated). There are no loops or conditionals — each variable resolves to a fully-rendered string produced by Go (so a missing block becomes `""`, not an empty `{% for %}`). Unknown variables are left as the literal `{{name}}` so typos remain visible in the persisted prompt.
+
+The athlete profile remains the **system prompt** for report/plan calls and is overridable separately via `ATHLETE_PROFILE_PATH` (see "Athlete Profile" above) — it is not part of the prompt-template loader.
+
+Anthropic model per capability is configurable via env vars: `ANTHROPIC_MODEL` is the global default; `ANTHROPIC_MODEL_{REPORT,PLAN,PROGRESS,PROFILE_EVOLVE,PROFILE_PATCH}` override per capability when set. The admin Prompts tab surfaces the effective model alongside each template.
+
+`testdata/prompts/` (git-ignored) holds dump-of-defaults starter copies — useful as a base for editing overrides locally.
+
 ## Current Telegram Behavior
 
 Implemented inbound commands:
@@ -239,6 +266,8 @@ Implemented routes:
 - `/api/report/{id}`
 - `/api/report/{id}/prompts`
 - `/api/profile/evolve`
+- `GET /api/prompts` — returns every registered prompt template (capability, kind, source: default|override, override path, effective model, declared variables, body)
+- `POST /api/prompts/reload` — re-reads override files from `PROMPTS_PATH` and returns the freshly-resolved templates (same shape as `GET /api/prompts`)
 - `/api/progress`
 - `/api/progress/interpret`
 - `/api/body-metrics`

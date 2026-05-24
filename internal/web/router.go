@@ -46,6 +46,8 @@ func NewRouter(cfg *config.Config, db *sql.DB, auth *wahoo.AuthHandler, syncer *
 	r.Delete("/api/report/{id}", deleteReportHandler(db))
 	r.Get("/api/report/{id}/prompts", reportPromptsHandler(db))
 	r.Post("/api/profile/evolve", evolveProfileHandler(orch))
+	r.Get("/api/prompts", promptsListHandler(orch))
+	r.Post("/api/prompts/reload", promptsReloadHandler(orch))
 	r.Get("/api/progress", progressHandler(db))
 	r.Post("/api/progress/interpret", progressInterpretHandler(orch))
 	r.Get("/api/workouts/{id}/data", workoutDataHandler(db))

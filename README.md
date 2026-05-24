@@ -177,6 +177,8 @@ The MCP server has its own config — see
 [`mcp-server/.env.example`](mcp-server/.env.example) and
 [`mcp-server/README.md`](mcp-server/README.md).
 
+**Tuning the coach's prompts and model.** Every Claude call has a baked-in default prompt. Drop a same-named `.md` file under `PROMPTS_PATH` (default `/data/prompts`) to override it — the **Prompts** admin tab lists every template, shows whether each one is the default or an override, and reloads from disk on demand without a restart. The Anthropic model is `ANTHROPIC_MODEL` globally, with optional per-capability overrides (`ANTHROPIC_MODEL_REPORT`, `_PLAN`, `_PROGRESS`, `_PROFILE_EVOLVE`, `_PROFILE_PATCH`). Details: [`CLAUDE.md`](CLAUDE.md) → "Current Prompt Templating".
+
 → Full variable list: **[`.env.example`](.env.example)** · behavior and runtime
 wiring: **[`ARCHITECTURE.md`](ARCHITECTURE.md)**
 

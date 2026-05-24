@@ -110,7 +110,8 @@ progress_analyses table (single saved interpretation + prompts)
 ### `internal/reporting`
 
 - assembles report input from profile, workouts, metrics, and notes
-- builds Claude prompts
+- builds Claude prompts via a five-capability `PromptLoader` (report, plan, progress, profile_evolve, profile_patch) with baked-in defaults overridable by `.md` files under `PROMPTS_PATH`
+- selects the Anthropic model per capability (`ANTHROPIC_MODEL` global default + `ANTHROPIC_MODEL_{REPORT,PLAN,PROGRESS,PROFILE_EVOLVE,PROFILE_PATCH}` overrides), wired through `ClaudeProvider.WithModelOverrides`
 - calls the Anthropic Messages API
 - renders report HTML
 - stores generated reports
@@ -239,6 +240,7 @@ progress_analyses table (single saved interpretation + prompts)
 - body metrics support date filtering in the UI and backend
 - workout rows expose note-state icons plus summary/zone/timeseries actions
 - the Reports & Plans table is grouped by period: each row pairs the plan and the report sharing the same `week_start` side-by-side (`week_end` may differ when execution extended past the planned 7-day window — the row uses the report's end when present), with `—` shown when one side hasn't been generated yet
+- a **Prompts** admin tab lists every registered Claude prompt template (capability + system/user slot) showing the active body, whether it is the baked-in default or an override loaded from `PROMPTS_PATH`, the override file path when applicable, the Anthropic model the capability will use, and the declared template variables. A "Reload from disk" button calls `POST /api/prompts/reload` so edits to override files take effect without a restart.
 
 ### Placeholder workout behavior
 
@@ -346,6 +348,8 @@ For the full route table with curl examples see [`docs/api.md`](docs/api.md).
 - `DELETE /api/report/{id}`
 - `GET /api/report/{id}/prompts`
 - `POST /api/profile/evolve`
+- `GET /api/prompts`
+- `POST /api/prompts/reload`
 - `GET /api/progress`
 - `POST /api/progress/interpret`
 - `GET /api/body-metrics`

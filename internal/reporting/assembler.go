@@ -126,211 +126,282 @@ func inclusiveDayRange(from, to time.Time) (time.Time, time.Time) {
 	return fromDay, toDay
 }
 
-// BuildPrompt constructs the LLM prompt from a ReportInput.
-// The result is deterministic for a given input — no randomness or I/O.
-func BuildPrompt(input *ReportInput) string {
-	var b strings.Builder
+// defaultPromptLoader is the baked-in-only loader used by BuildPrompt callers
+// that don't supply their own. main.go replaces it via SetDefaultPromptLoader
+// at startup so /data/prompts overrides take effect everywhere — including in
+// places (admin handlers, the MCP context endpoint) that don't have an
+// Orchestrator handy.
+var defaultPromptLoader = NewPromptLoader("")
 
-	isReport := input.Type == storage.ReportTypeWeeklyReport
-
-	if isReport {
-		fmt.Fprintf(&b, "Generate a training report for the period from %s to %s.\n\n",
-			input.WeekStart.Format("2006-01-02"),
-			input.WeekEnd.Format("2006-01-02"),
-		)
-		b.WriteString("Analyse what actually happened in this period. Where the athlete followed the plan, confirm it. Where they deviated, explain the implications. Highlight key metrics (HR drift/decoupling, TSS, power trends).\n\n")
-		b.WriteString("When evaluating structured sessions against a plan target (e.g. '45 min at 200W'), use the power zone timeline to find the main block duration and average — not the AvgP(W) column, which is the session-wide average diluted by warm-up and cool-down. A Z1 block at the start and end of a structured ride is a planned component, not a deviation.\n\n")
-		b.WriteString("The AvgHR column is also the session-wide average including warm-up and cool-down. Never cite it as HR compliance evidence for structured sessions — it will always read lower than actual working-block HR. To check an HR constraint: (1) find the main working block(s) in the power zone timeline by their start/end minutes, (2) read the HR zone timeline for those same minutes, (3) report the working-block HR average and peak zone. For example: if power shows two 15-min Z2 blocks at 10–25 min and 30–45 min, the relevant HR is what the HR zone timeline shows for those windows — not the session average.\n\n")
-		b.WriteString("When a session prescription includes an explicit success criterion, treat it as the primary pass/fail gate. Conditional in-session adjustments in the plan (e.g. 'reduce power if HR exceeds X') are coaching guidance — use your judgment to decide whether failing to apply them represents a meaningful deviation or simply a harder-than-expected execution. The answer depends on context: a minor HR overshoot on an otherwise successful block is different from a session where the HR constraint was the whole point.\n\n")
-	} else {
-		fmt.Fprintf(&b, "Generate a training plan for the period from %s to %s.\n\n",
-			input.WeekStart.Format("2006-01-02"),
-			input.WeekEnd.Format("2006-01-02"),
-		)
-		b.WriteString("Based on the athlete profile and recent training load, prescribe specific sessions for each day. Include target zones, duration, and the coaching rationale for each session.\n\n")
+// SetDefaultPromptLoader installs the process-wide loader used by BuildPrompt
+// (and the other prompt builders) when no explicit loader is passed. Call once
+// during startup before serving traffic. A nil loader is ignored.
+func SetDefaultPromptLoader(l *PromptLoader) {
+	if l == nil {
+		return
 	}
+	defaultPromptLoader = l
+}
 
-	b.WriteString("## Exact calendar for this period\n\n")
-	b.WriteString("Use the exact weekday/date mappings below when naming days in the output. Do not infer or rename weekdays separately from these dates.\n\n")
-	b.WriteString(formatPeriodCalendar(input.WeekStart, input.WeekEnd))
-	b.WriteString("\n")
+// DefaultPromptLoader returns the process-wide loader. Mostly useful for the
+// admin /api/prompts handler.
+func DefaultPromptLoader() *PromptLoader { return defaultPromptLoader }
 
+// BuildPrompt constructs the user prompt for a report or plan from input,
+// using the process-wide default loader. Deterministic — no randomness or I/O.
+func BuildPrompt(input *ReportInput) string {
+	return BuildPromptWith(defaultPromptLoader, input)
+}
+
+// BuildPromptWith renders the user prompt using a specific loader. A nil
+// loader falls back to the process default. Splits report vs plan onto two
+// separate capabilities so each can be overridden independently in /data/prompts.
+func BuildPromptWith(loader *PromptLoader, input *ReportInput) string {
+	if loader == nil {
+		loader = defaultPromptLoader
+	}
+	isReport := input.Type == storage.ReportTypeWeeklyReport
+	vars := buildPromptVars(input, isReport)
+	cap := CapPlan
+	if isReport {
+		cap = CapReport
+	}
+	return loader.Render(cap, KindUser, vars)
+}
+
+// buildPromptVars pre-renders every sub-block as a string so the template
+// itself can stay a flat {{var}} substitution. Conditionally-absent blocks
+// resolve to "" — the template authors decide whether to keep their
+// surrounding whitespace.
+func buildPromptVars(input *ReportInput, isReport bool) map[string]string {
+	vars := map[string]string{
+		"period_from":         input.WeekStart.Format("2006-01-02"),
+		"period_to":           input.WeekEnd.Format("2006-01-02"),
+		"period_calendar":     formatPeriodCalendar(input.WeekStart, input.WeekEnd),
+		"rides_block":         renderRidesBlock(input),
+		"body_metrics_block":  renderBodyMetricsBlock(input),
+		"notes_block":         renderNotesBlock(input),
+		"output_format_block": defaultOutputFormatBlock,
+	}
+	if isReport {
+		vars["prior_plan_block"] = renderPriorPlanBlock(input)
+		// Plan-only vars are absent from the report template; leave them
+		// unset so a stray {{preceding_reports_block}} in a user override
+		// stays visible as a literal placeholder.
+	} else {
+		vars["preceding_reports_block"] = renderPrecedingReportsBlock(input)
+		vars["user_prompt_block"] = renderUserPromptBlock(input)
+	}
+	return vars
+}
+
+// Each render* helper returns "" or a self-contained section terminated with
+// a blank line, so concatenating them in any order produces clean spacing.
+
+func renderRidesBlock(input *ReportInput) string {
+	var b strings.Builder
 	b.WriteString("## Rides in this period\n\n")
 	if len(input.Rides) == 0 {
 		b.WriteString("No rides recorded in this period.\n\n")
-	} else {
-		b.WriteString("Date       | Type            | Dur(min) | AvgP(W) | NP(W) | IF   |  VI  | AvgHR | AvgCad | Drift% | TSS\n")
-		b.WriteString("-----------|-----------------|----------|---------|-------|------|------|-------|--------|--------|-----\n")
-		for _, r := range input.Rides {
-			fmt.Fprintf(&b, "%s | %-15s | %s | %s | %s | %s | %s | %s | %s | %s | %s\n",
-				r.Date.Format("2006-01-02"),
-				padOrDash(r.WorkoutType, 15),
-				fmtOptFloat(r.DurationMin, "%.0f"),
-				fmtOptFloat(r.AvgPower, "%.0f"),
-				fmtOptFloat(r.NormalizedPower, "%.0f"),
-				fmtOptFloat(r.IntensityFactor, "%.2f"),
-				fmtOptFloat(r.VariabilityIndex, "%.2f"),
-				fmtOptFloat(r.AvgHR, "%.0f"),
-				fmtOptFloat(r.AvgCadence, "%.0f"),
-				fmtOptFloat(r.HRDriftPct, "%.1f"),
-				fmtOptFloat(r.TSS, "%.0f"),
-			)
+		return b.String()
+	}
+	b.WriteString("Date       | Type            | Dur(min) | AvgP(W) | NP(W) | IF   |  VI  | AvgHR | AvgCad | Drift% | TSS\n")
+	b.WriteString("-----------|-----------------|----------|---------|-------|------|------|-------|--------|--------|-----\n")
+	for _, r := range input.Rides {
+		fmt.Fprintf(&b, "%s | %-15s | %s | %s | %s | %s | %s | %s | %s | %s | %s\n",
+			r.Date.Format("2006-01-02"),
+			padOrDash(r.WorkoutType, 15),
+			fmtOptFloat(r.DurationMin, "%.0f"),
+			fmtOptFloat(r.AvgPower, "%.0f"),
+			fmtOptFloat(r.NormalizedPower, "%.0f"),
+			fmtOptFloat(r.IntensityFactor, "%.2f"),
+			fmtOptFloat(r.VariabilityIndex, "%.2f"),
+			fmtOptFloat(r.AvgHR, "%.0f"),
+			fmtOptFloat(r.AvgCadence, "%.0f"),
+			fmtOptFloat(r.HRDriftPct, "%.1f"),
+			fmtOptFloat(r.TSS, "%.0f"),
+		)
+	}
+	b.WriteString("\nVI (Variability Index) = NP/AvgPower. VI ≥1.15 signals intermittent/stop-go riding — use power zone percentages as the primary effort signal for those rides rather than the zone timeline.\n")
+	b.WriteString("\n")
+
+	for _, r := range input.Rides {
+		hasZones := r.PwrZ1Pct != nil
+		hasCadenceDist := r.CadLT70Pct != nil
+		hasPowerTimeline := r.ZoneTimeline != nil && *r.ZoneTimeline != ""
+		hasHRTimeline := r.HRZoneTimeline != nil && *r.HRZoneTimeline != ""
+		if !hasZones && !hasCadenceDist && !hasPowerTimeline && !hasHRTimeline {
+			continue
 		}
-		b.WriteString("\nVI (Variability Index) = NP/AvgPower. VI ≥1.15 signals intermittent/stop-go riding — use power zone percentages as the primary effort signal for those rides rather than the zone timeline.\n")
-		b.WriteString("\n")
+		fmt.Fprintf(&b, "### %s %s\n\n", r.Date.Format("2006-01-02"), r.WorkoutType)
 
-		// Per-ride detail: zone distributions and power zone timeline.
-		for _, r := range input.Rides {
-			hasZones := r.PwrZ1Pct != nil
-			hasCadenceDist := r.CadLT70Pct != nil
-			hasPowerTimeline := r.ZoneTimeline != nil && *r.ZoneTimeline != ""
-			hasHRTimeline := r.HRZoneTimeline != nil && *r.HRZoneTimeline != ""
-			if !hasZones && !hasCadenceDist && !hasPowerTimeline && !hasHRTimeline {
-				continue
-			}
-			fmt.Fprintf(&b, "### %s %s\n\n", r.Date.Format("2006-01-02"), r.WorkoutType)
-
-			if hasZones {
-				b.WriteString("Power zones: ")
+		if hasZones {
+			b.WriteString("Power zones: ")
+			fmt.Fprintf(&b, "Z1=%.0f%% Z2=%.0f%% Z3=%.0f%% Z4=%.0f%% Z5=%.0f%%",
+				derefFloat(r.PwrZ1Pct), derefFloat(r.PwrZ2Pct), derefFloat(r.PwrZ3Pct),
+				derefFloat(r.PwrZ4Pct), derefFloat(r.PwrZ5Pct))
+			b.WriteString("\n")
+			if r.HRZ1Pct != nil {
+				b.WriteString("HR zones:    ")
 				fmt.Fprintf(&b, "Z1=%.0f%% Z2=%.0f%% Z3=%.0f%% Z4=%.0f%% Z5=%.0f%%",
-					derefFloat(r.PwrZ1Pct), derefFloat(r.PwrZ2Pct), derefFloat(r.PwrZ3Pct),
-					derefFloat(r.PwrZ4Pct), derefFloat(r.PwrZ5Pct))
+					derefFloat(r.HRZ1Pct), derefFloat(r.HRZ2Pct), derefFloat(r.HRZ3Pct),
+					derefFloat(r.HRZ4Pct), derefFloat(r.HRZ5Pct))
 				b.WriteString("\n")
-				if r.HRZ1Pct != nil {
-					b.WriteString("HR zones:    ")
-					fmt.Fprintf(&b, "Z1=%.0f%% Z2=%.0f%% Z3=%.0f%% Z4=%.0f%% Z5=%.0f%%",
-						derefFloat(r.HRZ1Pct), derefFloat(r.HRZ2Pct), derefFloat(r.HRZ3Pct),
-						derefFloat(r.HRZ4Pct), derefFloat(r.HRZ5Pct))
-					b.WriteString("\n")
-				}
-			}
-			if hasCadenceDist {
-				b.WriteString("Cadence:     ")
-				fmt.Fprintf(&b, "<70=%.0f%% 70-85=%.0f%% 85-100=%.0f%% 100+=%.0f%%",
-					derefFloat(r.CadLT70Pct), derefFloat(r.Cad70To85Pct), derefFloat(r.Cad85To100Pct), derefFloat(r.CadGE100Pct))
-				b.WriteString("\n")
-			}
-
-			if hasPowerTimeline {
-				b.WriteString("\nPower zone timeline:\n")
-				b.WriteString(formatZoneTimeline(*r.ZoneTimeline))
-			}
-			if hasHRTimeline {
-				b.WriteString("\nHR zone timeline:\n")
-				b.WriteString(formatHRZoneTimeline(*r.HRZoneTimeline))
-			}
-			b.WriteString("\n")
-		}
-	}
-
-	if len(input.Notes) > 0 {
-		bodyMetrics := make([]NoteSummary, 0)
-		for _, n := range input.Notes {
-			if n.WeightKG != nil || n.BodyFatPct != nil || n.MuscleMassKG != nil || n.BodyWaterPct != nil || n.BMRKcal != nil {
-				bodyMetrics = append(bodyMetrics, n)
 			}
 		}
-		if len(bodyMetrics) > 0 {
-			b.WriteString("## Body metrics\n\n")
-			for _, n := range bodyMetrics {
-				fmt.Fprintf(&b, "- %s", n.Timestamp.Format("2006-01-02 15:04"))
-				if n.WeightKG != nil {
-					fmt.Fprintf(&b, " weight=%.1fkg", *n.WeightKG)
-				}
-				if n.BodyFatPct != nil {
-					fmt.Fprintf(&b, " bf=%.1f%%", *n.BodyFatPct)
-				}
-				if n.MuscleMassKG != nil {
-					fmt.Fprintf(&b, " muscle=%.1fkg", *n.MuscleMassKG)
-				}
-				if n.BodyWaterPct != nil {
-					fmt.Fprintf(&b, " water=%.1f%%", *n.BodyWaterPct)
-				}
-				if n.BMRKcal != nil {
-					fmt.Fprintf(&b, " bmr=%.0fkcal", *n.BMRKcal)
-				}
-				b.WriteString("\n")
-			}
+		if hasCadenceDist {
+			b.WriteString("Cadence:     ")
+			fmt.Fprintf(&b, "<70=%.0f%% 70-85=%.0f%% 85-100=%.0f%% 100+=%.0f%%",
+				derefFloat(r.CadLT70Pct), derefFloat(r.Cad70To85Pct), derefFloat(r.Cad85To100Pct), derefFloat(r.CadGE100Pct))
 			b.WriteString("\n")
 		}
 
-		b.WriteString("## Athlete notes\n\n")
-		for _, n := range input.Notes {
-			fmt.Fprintf(&b, "- %s [%s]", n.Timestamp.Format("2006-01-02 15:04"), string(n.Type))
-			if n.RPE != nil {
-				fmt.Fprintf(&b, " RPE=%d", *n.RPE)
-			}
-			if n.WeightKG != nil {
-				fmt.Fprintf(&b, " weight=%.1fkg", *n.WeightKG)
-			}
-			if n.BodyFatPct != nil {
-				fmt.Fprintf(&b, " bf=%.1f%%", *n.BodyFatPct)
-			}
-			if n.MuscleMassKG != nil {
-				fmt.Fprintf(&b, " muscle=%.1fkg", *n.MuscleMassKG)
-			}
-			if n.BodyWaterPct != nil {
-				fmt.Fprintf(&b, " water=%.1f%%", *n.BodyWaterPct)
-			}
-			if n.BMRKcal != nil {
-				fmt.Fprintf(&b, " bmr=%.0fkcal", *n.BMRKcal)
-			}
-			if n.Text != nil && *n.Text != "" {
-				fmt.Fprintf(&b, " — %s", *n.Text)
-			}
-			b.WriteString("\n")
+		if hasPowerTimeline {
+			b.WriteString("\nPower zone timeline:\n")
+			b.WriteString(formatZoneTimeline(*r.ZoneTimeline))
+		}
+		if hasHRTimeline {
+			b.WriteString("\nHR zone timeline:\n")
+			b.WriteString(formatHRZoneTimeline(*r.HRZoneTimeline))
 		}
 		b.WriteString("\n")
 	}
+	return b.String()
+}
 
-	if !isReport && len(input.PrecedingReports) > 0 {
-		b.WriteString("## Coach's analysis of the periods leading up to this plan\n\n")
-		b.WriteString("These are the weekly reports you have just produced for the most recent training periods, oldest first. The last entry is the period that just ended.\n\n")
-		for i, pr := range input.PrecedingReports {
-			label := fmt.Sprintf("### Period %d: %s – %s",
-				i+1,
-				pr.WeekStart.Format("2006-01-02"),
-				pr.WeekEnd.Format("2006-01-02"),
-			)
-			if i == len(input.PrecedingReports)-1 {
-				label += " (just ended)"
-			}
-			b.WriteString(label)
-			b.WriteString("\n\n")
-			b.WriteString(strings.TrimSpace(pr.Narrative))
-			b.WriteString("\n\n")
-		}
-		b.WriteString("Build this plan as the direct continuation of those analyses. Treat the most recent period's forward-looking recommendations as load-bearing — adopt the prescribed progressions, intensities, and structural ideas (e.g. outdoor sessions, climbing simulations) rather than restarting at lower volumes. Only depart from those recommendations when the athlete profile, athlete constraints, or warning flags below clearly contradict them; if you do depart, briefly say why in the rationale for that day.\n\n")
+func renderBodyMetricsBlock(input *ReportInput) string {
+	if len(input.Notes) == 0 {
+		return ""
 	}
-
-	if !isReport && input.UserPrompt != "" {
-		b.WriteString("## Athlete constraints / notes for this period\n\n")
-		b.WriteString(input.UserPrompt)
-		b.WriteString("\n\n")
-		b.WriteString("Take these constraints into account when building the plan.\n\n")
-	}
-
-	if isReport && input.PriorPlanNarrative != "" {
-		b.WriteString("## Training plan for this period (what was prescribed)\n\n")
-		b.WriteString(input.PriorPlanNarrative)
-		b.WriteString("\n\n")
-		b.WriteString("Compare actual execution against this plan. Note compliance, deviations, and their likely causes.\n\n")
-		if reportExtendsBeyondPlannedWeek(input) {
-			b.WriteString("The actual execution window extends beyond the original planned 7-day block. Treat the extra days as a continuation after the planned week ended: explain how execution drifted beyond the original window, assess what that means for fatigue and progression, and use that extended reality when framing the next period.\n\n")
+	bodyMetrics := make([]NoteSummary, 0)
+	for _, n := range input.Notes {
+		if n.WeightKG != nil || n.BodyFatPct != nil || n.MuscleMassKG != nil || n.BodyWaterPct != nil || n.BMRKcal != nil {
+			bodyMetrics = append(bodyMetrics, n)
 		}
 	}
+	if len(bodyMetrics) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Body metrics\n\n")
+	for _, n := range bodyMetrics {
+		fmt.Fprintf(&b, "- %s", n.Timestamp.Format("2006-01-02 15:04"))
+		if n.WeightKG != nil {
+			fmt.Fprintf(&b, " weight=%.1fkg", *n.WeightKG)
+		}
+		if n.BodyFatPct != nil {
+			fmt.Fprintf(&b, " bf=%.1f%%", *n.BodyFatPct)
+		}
+		if n.MuscleMassKG != nil {
+			fmt.Fprintf(&b, " muscle=%.1fkg", *n.MuscleMassKG)
+		}
+		if n.BodyWaterPct != nil {
+			fmt.Fprintf(&b, " water=%.1f%%", *n.BodyWaterPct)
+		}
+		if n.BMRKcal != nil {
+			fmt.Fprintf(&b, " bmr=%.0fkcal", *n.BMRKcal)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+	return b.String()
+}
 
-	b.WriteString(`## Output format
+func renderNotesBlock(input *ReportInput) string {
+	if len(input.Notes) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Athlete notes\n\n")
+	for _, n := range input.Notes {
+		fmt.Fprintf(&b, "- %s [%s]", n.Timestamp.Format("2006-01-02 15:04"), string(n.Type))
+		if n.RPE != nil {
+			fmt.Fprintf(&b, " RPE=%d", *n.RPE)
+		}
+		if n.WeightKG != nil {
+			fmt.Fprintf(&b, " weight=%.1fkg", *n.WeightKG)
+		}
+		if n.BodyFatPct != nil {
+			fmt.Fprintf(&b, " bf=%.1f%%", *n.BodyFatPct)
+		}
+		if n.MuscleMassKG != nil {
+			fmt.Fprintf(&b, " muscle=%.1fkg", *n.MuscleMassKG)
+		}
+		if n.BodyWaterPct != nil {
+			fmt.Fprintf(&b, " water=%.1f%%", *n.BodyWaterPct)
+		}
+		if n.BMRKcal != nil {
+			fmt.Fprintf(&b, " bmr=%.0fkcal", *n.BMRKcal)
+		}
+		if n.Text != nil && *n.Text != "" {
+			fmt.Fprintf(&b, " — %s", *n.Text)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
+func renderPrecedingReportsBlock(input *ReportInput) string {
+	if len(input.PrecedingReports) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Coach's analysis of the periods leading up to this plan\n\n")
+	b.WriteString("These are the weekly reports you have just produced for the most recent training periods, oldest first. The last entry is the period that just ended.\n\n")
+	for i, pr := range input.PrecedingReports {
+		label := fmt.Sprintf("### Period %d: %s – %s",
+			i+1,
+			pr.WeekStart.Format("2006-01-02"),
+			pr.WeekEnd.Format("2006-01-02"),
+		)
+		if i == len(input.PrecedingReports)-1 {
+			label += " (just ended)"
+		}
+		b.WriteString(label)
+		b.WriteString("\n\n")
+		b.WriteString(strings.TrimSpace(pr.Narrative))
+		b.WriteString("\n\n")
+	}
+	b.WriteString("Build this plan as the direct continuation of those analyses. Treat the most recent period's forward-looking recommendations as load-bearing — adopt the prescribed progressions, intensities, and structural ideas (e.g. outdoor sessions, climbing simulations) rather than restarting at lower volumes. Only depart from those recommendations when the athlete profile, athlete constraints, or warning flags below clearly contradict them; if you do depart, briefly say why in the rationale for that day.\n\n")
+	return b.String()
+}
+
+func renderUserPromptBlock(input *ReportInput) string {
+	if input.UserPrompt == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Athlete constraints / notes for this period\n\n")
+	b.WriteString(input.UserPrompt)
+	b.WriteString("\n\n")
+	b.WriteString("Take these constraints into account when building the plan.\n\n")
+	return b.String()
+}
+
+func renderPriorPlanBlock(input *ReportInput) string {
+	if input.PriorPlanNarrative == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Training plan for this period (what was prescribed)\n\n")
+	b.WriteString(input.PriorPlanNarrative)
+	b.WriteString("\n\n")
+	b.WriteString("Compare actual execution against this plan. Note compliance, deviations, and their likely causes.\n\n")
+	if reportExtendsBeyondPlannedWeek(input) {
+		b.WriteString("The actual execution window extends beyond the original planned 7-day block. Treat the extra days as a continuation after the planned week ended: explain how execution drifted beyond the original window, assess what that means for fatigue and progression, and use that extended reality when framing the next period.\n\n")
+	}
+	return b.String()
+}
+
+const defaultOutputFormatBlock = `## Output format
 
 Respond with a JSON object containing exactly two fields:
 - "summary": a compact plain-text coaching summary (max 5 lines, no markdown) suitable for Telegram
 - "narrative": the full coaching analysis in markdown, with sections, observations, and recommendations
 
 Example:
-{"summary":"...", "narrative":"..."}`)
-
-	return b.String()
-}
+{"summary":"...", "narrative":"..."}`
 
 func derefFloat(v *float64) float64 {
 	if v == nil {

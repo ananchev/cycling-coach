@@ -1,0 +1,158 @@
+package reporting
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSubstituteVars_BasicAndWhitespace(t *testing.T) {
+	body := "Hello {{name}}, FTP={{ftp_watts}} {{ also_ok }} {{notFound}}"
+	got := substituteVars(body, map[string]string{
+		"name":      "Anton",
+		"ftp_watts": "251",
+		"also_ok":   "trimmed",
+	})
+	want := "Hello Anton, FTP=251 trimmed {{notFound}}"
+	if got != want {
+		t.Errorf("got = %q, want %q", got, want)
+	}
+}
+
+func TestSubstituteVars_NoPlaceholdersReturnsBodyUnchanged(t *testing.T) {
+	body := "Plain text with no placeholders."
+	if got := substituteVars(body, map[string]string{"x": "1"}); got != body {
+		t.Errorf("body should be returned unchanged, got = %q", got)
+	}
+}
+
+func TestPromptLoader_DefaultsWhenDirEmpty(t *testing.T) {
+	l := NewPromptLoader("")
+	for _, cap := range AllCapabilities {
+		for _, kind := range []Kind{KindSystem, KindUser} {
+			tmpl := l.Get(cap, kind)
+			// Some capabilities don't have a system slot — skip those.
+			if tmpl.Filename == "" {
+				continue
+			}
+			if tmpl.Source != SourceDefault {
+				t.Errorf("%s/%s source = %q, want default (no override dir)", cap, kind, tmpl.Source)
+			}
+		}
+	}
+}
+
+func TestPromptLoader_OverrideTakesPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	const override = "OVERRIDE BODY {{athlete_profile}}"
+	if err := os.WriteFile(filepath.Join(dir, "progress_user.md"), []byte(override), 0644); err != nil {
+		t.Fatalf("write override: %v", err)
+	}
+	l := NewPromptLoader(dir)
+
+	got := l.Get(CapProgress, KindUser)
+	if got.Source != SourceOverride {
+		t.Errorf("Source = %q, want override", got.Source)
+	}
+	if got.Body != override {
+		t.Errorf("Body = %q, want %q", got.Body, override)
+	}
+	if got.Path == "" {
+		t.Error("Path should be set when Source == override")
+	}
+
+	// Other slots still default.
+	sys := l.Get(CapProgress, KindSystem)
+	if sys.Source != SourceDefault {
+		t.Errorf("system slot Source = %q, want default", sys.Source)
+	}
+}
+
+func TestPromptLoader_ReloadPicksUpNewFile(t *testing.T) {
+	dir := t.TempDir()
+	l := NewPromptLoader(dir)
+	if l.Get(CapProfilePatch, KindUser).Source != SourceDefault {
+		t.Fatal("expected default before override is written")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "profile_patch_user.md"), []byte("NEW {{week_ending}}"), 0644); err != nil {
+		t.Fatalf("write override: %v", err)
+	}
+	l.Reload()
+	got := l.Get(CapProfilePatch, KindUser)
+	if got.Source != SourceOverride {
+		t.Errorf("after Reload, Source = %q, want override", got.Source)
+	}
+	if !strings.HasPrefix(got.Body, "NEW") {
+		t.Errorf("after Reload, body = %q, want NEW…", got.Body)
+	}
+}
+
+func TestPromptLoader_RenderOverride_ApplyVars(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "profile_patch_user.md"),
+		[]byte("Week {{week_ending}} TSS={{total_tss}}"), 0644); err != nil {
+		t.Fatalf("write override: %v", err)
+	}
+	l := NewPromptLoader(dir)
+	got := l.Render(CapProfilePatch, KindUser, map[string]string{
+		"week_ending": "2026-05-24",
+		"total_tss":   "412",
+	})
+	if got != "Week 2026-05-24 TSS=412" {
+		t.Errorf("Render = %q", got)
+	}
+}
+
+func TestPromptLoader_List_StableOrder(t *testing.T) {
+	l := NewPromptLoader("")
+	prev := -1
+	for _, tmpl := range l.List() {
+		cur := capabilityOrder(tmpl.Capability)
+		if cur < prev {
+			t.Errorf("List capability order regressed: %s appeared after a later one", tmpl.Capability)
+		}
+		prev = cur
+	}
+	seen := map[Capability]bool{}
+	for _, tmpl := range l.List() {
+		seen[tmpl.Capability] = true
+	}
+	for _, want := range AllCapabilities {
+		if !seen[want] {
+			t.Errorf("List missing capability %s", want)
+		}
+	}
+}
+
+func TestClaudeProvider_ModelFor_PerCapability(t *testing.T) {
+	p := NewClaudeProvider("k", "default-model").WithModelOverrides(map[Capability]string{
+		CapReport:        "opus-for-report",
+		CapProfilePatch:  "haiku-for-patch",
+		CapProfileEvolve: "", // empty must be ignored, not erase the default
+	})
+	cases := []struct {
+		cap  Capability
+		want string
+	}{
+		{CapReport, "opus-for-report"},
+		{CapProfilePatch, "haiku-for-patch"},
+		{CapPlan, "default-model"},
+		{CapProgress, "default-model"},
+		{CapProfileEvolve, "default-model"},
+	}
+	for _, c := range cases {
+		if got := p.ModelFor(c.cap); got != c.want {
+			t.Errorf("ModelFor(%s) = %q, want %q", c.cap, got, c.want)
+		}
+	}
+}
+
+func TestSetDefaultPromptLoader_NilIsNoOp(t *testing.T) {
+	prev := DefaultPromptLoader()
+	defer SetDefaultPromptLoader(prev)
+	SetDefaultPromptLoader(nil)
+	if DefaultPromptLoader() != prev {
+		t.Error("SetDefaultPromptLoader(nil) should leave the previous loader installed")
+	}
+}

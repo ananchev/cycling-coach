@@ -132,6 +132,7 @@ var adminTmpl = template.Must(template.New("admin").Funcs(template.FuncMap{
   <div class="tab{{if eq .ActiveTab "wyze"}} active{{end}}" onclick="switchTab('wyze')">Wyze Sync</div>
   <div class="tab{{if eq .ActiveTab "body"}} active{{end}}" onclick="switchTab('body')">Body Metrics</div>
   <div class="tab{{if eq .ActiveTab "progress"}} active{{end}}" onclick="switchTab('progress')">Progress</div>
+  <div class="tab{{if eq .ActiveTab "prompts"}} active{{end}}" onclick="switchTab('prompts')">Prompts</div>
   <div class="tab{{if eq .ActiveTab "logs"}} active{{end}}" onclick="switchTab('logs')">Logs</div>
 </div>
 
@@ -458,6 +459,17 @@ var adminTmpl = template.Must(template.New("admin").Funcs(template.FuncMap{
 </div><!-- /tab-progress -->
 
 <!-- ==================== LOGS TAB ==================== -->
+<div class="tab-pane{{if eq .ActiveTab "prompts"}} active{{end}}" id="tab-prompts">
+<div class="card">
+  <h2>Prompt templates &nbsp;<span id="prompts-dir-badge" style="font-size:.78rem;font-weight:400;color:#6b7280"></span></h2>
+  <p class="hint" style="margin-bottom:12px">View-only. Each capability has a baked-in default plus an optional override file under <code>PROMPTS_PATH</code>. Drop a matching <code>.md</code> file in that directory to override; the next request will pick it up after you click <strong>Reload</strong>. Per-capability Anthropic model overrides are set via env vars (<code>ANTHROPIC_MODEL_REPORT</code>, <code>_PLAN</code>, <code>_PROGRESS</code>, <code>_PROFILE_EVOLVE</code>, <code>_PROFILE_PATCH</code>).</p>
+  <div style="display:flex;gap:8px;margin-bottom:12px">
+    <button id="prompts-reload-btn" onclick="reloadPrompts()"><span class="spinner" id="prompts-reload-spin"></span>Reload from disk</button>
+  </div>
+  <div id="prompts-list"></div>
+</div>
+</div><!-- /tab-prompts -->
+
 <div class="tab-pane{{if eq .ActiveTab "logs"}} active{{end}}" id="tab-logs">
 <div class="card">
   <h2>Live Logs &nbsp;<span id="log-dot" style="font-size:.75rem;font-weight:400;color:#6b7280">&#9679; connecting</span></h2>
@@ -493,7 +505,7 @@ var adminTmpl = template.Must(template.New("admin").Funcs(template.FuncMap{
 </div>
 
 <script>
-var tabNames = ['actions','workouts','reports','wyze','body','progress','logs'];
+var tabNames = ['actions','workouts','reports','wyze','body','progress','prompts','logs'];
 function switchTab(name) {
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
@@ -1149,12 +1161,87 @@ switchTab = function(name) {
   origSwitchTab(name);
   if (name === 'body') loadBodyCharts();
   if (name === 'progress') loadProgress();
+  if (name === 'prompts') loadPrompts();
 };
 if (tabNames.indexOf('body') >= 0 && document.getElementById('tab-body').classList.contains('active')) {
   loadBodyCharts();
 }
 if (tabNames.indexOf('progress') >= 0 && document.getElementById('tab-progress').classList.contains('active')) {
   loadProgress();
+}
+if (document.getElementById('tab-prompts') && document.getElementById('tab-prompts').classList.contains('active')) {
+  loadPrompts();
+}
+
+// --- prompts tab ---
+var promptsLoaded = false;
+function loadPrompts(forceReload) {
+  if (promptsLoaded && !forceReload) return;
+  promptsLoaded = true;
+  fetch('/api/prompts').then(function(r) {
+    if (!r.ok) throw new Error('Failed to load prompts (status ' + r.status + ')');
+    return r.json();
+  }).then(renderPrompts).catch(function(e) {
+    document.getElementById('prompts-list').innerHTML = '<div style="color:#b91c1c">' + escapeHTML(e.toString()) + '</div>';
+  });
+}
+
+async function reloadPrompts() {
+  var btn = document.getElementById('prompts-reload-btn');
+  var spin = document.getElementById('prompts-reload-spin');
+  btn.disabled = true; spin.style.display = 'inline-block';
+  try {
+    var r = await fetch('/api/prompts/reload', {method: 'POST'});
+    if (!r.ok) throw new Error('Reload failed (status ' + r.status + ')');
+    var data = await r.json();
+    renderPrompts(data);
+  } catch (e) {
+    document.getElementById('prompts-list').innerHTML = '<div style="color:#b91c1c">' + escapeHTML(e.toString()) + '</div>';
+  } finally {
+    btn.disabled = false; spin.style.display = 'none';
+  }
+}
+
+function renderPrompts(data) {
+  var dirBadge = document.getElementById('prompts-dir-badge');
+  if (data.dir) {
+    dirBadge.textContent = 'overrides scanned from ' + data.dir;
+  } else {
+    dirBadge.textContent = 'overrides disabled (PROMPTS_PATH unset)';
+  }
+  var list = document.getElementById('prompts-list');
+  if (!data.items || !data.items.length) {
+    list.innerHTML = '<div class="hint">No templates registered.</div>';
+    return;
+  }
+  var parts = [];
+  data.items.forEach(function(t) {
+    var isOverride = t.source === 'override';
+    var badge = isOverride
+      ? '<span style="background:#22c55e;color:#fff;padding:2px 8px;border-radius:4px;font-size:.72rem;margin-left:8px">OVERRIDE</span>'
+      : '<span style="background:#9ca3af;color:#fff;padding:2px 8px;border-radius:4px;font-size:.72rem;margin-left:8px">default</span>';
+    var path = isOverride && t.path ? '<div style="font-size:.78rem;color:#6b7280;margin-top:2px"><code>' + escapeHTML(t.path) + '</code></div>' : '';
+    var vars = (t.variables && t.variables.length)
+      ? '<div style="font-size:.78rem;color:#374151;margin-top:6px">Variables: ' + t.variables.map(function(v){return '<code>' + '{' + '{' + v + '}' + '}' + '</code>';}).join(' ') + '</div>'
+      : '';
+    var modelLine = t.model ? '<div style="font-size:.78rem;color:#374151;margin-top:2px">Model: <code>' + escapeHTML(t.model) + '</code></div>' : '';
+    parts.push(
+      '<details style="border:1px solid #e5e7eb;border-radius:6px;margin-bottom:10px;padding:10px 14px">'
+      + '<summary style="cursor:pointer;font-weight:600">' + escapeHTML(t.capability) + ' &middot; ' + escapeHTML(t.kind) + badge + '</summary>'
+      + path
+      + modelLine
+      + vars
+      + '<pre style="background:#f8fafc;color:#111;font-family:\'Courier New\',monospace;font-size:.78rem;padding:10px;border-radius:6px;max-height:420px;overflow:auto;white-space:pre-wrap;margin-top:10px">' + escapeHTML(t.body) + '</pre>'
+      + '</details>'
+    );
+  });
+  list.innerHTML = parts.join('');
+}
+
+function escapeHTML(s) {
+  return String(s).replace(/[&<>'"]/g, function(c) {
+    return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#39;'})[c];
+  });
 }
 
 // --- progress tab ---

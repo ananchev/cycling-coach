@@ -107,7 +107,7 @@ func TestGenerateProgressAnalysis_SavesSingleInterpretation(t *testing.T) {
 }
 
 func TestBuildProgressAnalysisUserPrompt_IncludesKPIExplanations(t *testing.T) {
-	got := buildProgressAnalysisUserPrompt("profile", `{"period":"2026-04-01 to 2026-04-14"}`)
+	got := buildProgressAnalysisUserPrompt(nil, "profile", `{"period":"2026-04-01 to 2026-04-14"}`)
 	for _, want := range []string{
 		"Aerobic Efficiency (EF)",
 		"Active Calorie Burn",

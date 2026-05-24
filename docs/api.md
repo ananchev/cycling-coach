@@ -56,6 +56,30 @@ endpoints see [`mcp-api.md`](mcp-api.md).
 | `GET` | `/api/progress` | KPI snapshot for a date range |
 | `POST` | `/api/progress/interpret` | Generate and save an AI interpretation of the current KPIs |
 
+### Prompts
+
+| Method | Route | Description |
+|--------|-------|-------------|
+| `GET` | `/api/prompts` | List every registered prompt template with the active body, override status, override file path, declared variables, and the Anthropic model the capability will use |
+| `POST` | `/api/prompts/reload` | Re-read override files from `PROMPTS_PATH` and return the freshly-resolved templates (same body shape as `GET /api/prompts`) |
+
+Each item in the response carries:
+
+```json
+{
+  "capability": "report",
+  "kind": "user",
+  "filename": "report_user.md",
+  "source": "default",                // or "override"
+  "path": "/data/prompts/report_user.md",  // present only when source == override
+  "model": "claude-sonnet-4-20250514",
+  "variables": ["period_from", "period_to", "..."],
+  "body": "Generate a training report for the period from {{period_from}} to {{period_to}}..."
+}
+```
+
+Both endpoints are powered by `internal/web/prompts.go` and are visible in the admin UI under the **Prompts** tab.
+
 ### Notes
 
 | Method | Route | Description |

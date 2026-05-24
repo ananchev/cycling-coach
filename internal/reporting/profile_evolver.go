@@ -33,8 +33,12 @@ func (e *EvolveValidationError) Error() string {
 // EvolveProfile fetches the last lastN weekly_report summaries, sends them to
 // Claude together with the current athlete profile, and asks Claude to produce
 // an updated profile. The existing profile is backed up with a timestamp suffix
-// before the new content is written.
-func EvolveProfile(ctx context.Context, db *sql.DB, profilePath string, provider *ClaudeProvider, lastN int) (*EvolveProfileResult, error) {
+// before the new content is written. A nil loader falls back to the process
+// default — production wires the override-aware loader.
+func EvolveProfile(ctx context.Context, db *sql.DB, profilePath string, provider *ClaudeProvider, loader *PromptLoader, lastN int) (*EvolveProfileResult, error) {
+	if loader == nil {
+		loader = defaultPromptLoader
+	}
 	// 1. Read the current profile.
 	currentProfile, err := os.ReadFile(profilePath)
 	if err != nil {
@@ -67,10 +71,10 @@ func EvolveProfile(ctx context.Context, db *sql.DB, profilePath string, provider
 		reportsSection.WriteString("\n")
 	}
 
-	prompt := buildProfileEvolutionPrompt(string(currentProfile), reportsSection.String(), len(reports))
+	prompt := buildProfileEvolutionPrompt(loader, string(currentProfile), reportsSection.String(), len(reports))
 
 	// 4. Call Claude for the updated profile text.
-	newProfile, err := provider.CallRaw(ctx, "", prompt)
+	newProfile, err := provider.callRawFor(ctx, CapProfileEvolve, "", prompt)
 	if err != nil {
 		return nil, fmt.Errorf("reporting.EvolveProfile: call Claude: %w", err)
 	}
@@ -152,32 +156,13 @@ func validateEvolvedProfile(profile string) error {
 	return nil
 }
 
-func buildProfileEvolutionPrompt(currentProfile, reportsSection string, n int) string {
-	return fmt.Sprintf(`You are a cycling coach maintaining an athlete profile that serves as the system prompt for generating weekly training reports and plans.
-
-Below is the current athlete profile followed by the last %d weekly training reports (oldest first). Based on the training trends, performance progression, and patterns in these reports, produce an UPDATED version of the athlete profile.
-
-Rules:
-- Output ONLY the updated profile markdown — no preamble, no explanation, no code fences
-- Preserve the exact markdown structure and ALL section headings of the original
-- The following sections MUST appear verbatim in the output (you may update their content but never remove or rename them):
-  - "Heart Rate Zones"
-  - "Power Zones"
-  - "How to interpret the pre-computed metrics"
-  - "Your role as coach"
-  - "Weekly structure template"
-  - "Warning flags"
-  - "Recent training weeks"
-  - "Stelvio readiness milestones"
-- Update numeric values (FTP, HR zones, power zones, weight) ONLY when there is clear evidence of sustained change across multiple reports
-- Update "Training history and current phase" to reflect recent progression from the reports
-- Update "Last Updated" to today's date
-- Keep coaching philosophy and personal goals intact unless the reports clearly indicate a shift
-
-## Current athlete profile
-
-%s
-
-## Last %d weekly training reports (oldest first)
-%s`, n, currentProfile, n, reportsSection)
+func buildProfileEvolutionPrompt(loader *PromptLoader, currentProfile, reportsSection string, n int) string {
+	if loader == nil {
+		loader = defaultPromptLoader
+	}
+	return loader.Render(CapProfileEvolve, KindUser, map[string]string{
+		"n":               fmt.Sprintf("%d", n),
+		"current_profile": currentProfile,
+		"reports_section": reportsSection,
+	})
 }

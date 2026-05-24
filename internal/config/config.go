@@ -20,6 +20,13 @@ type Config struct {
 	// Anthropic
 	AnthropicAPIKey string
 	AnthropicModel  string
+	// Per-capability model overrides. Empty values mean "use AnthropicModel".
+	// Each maps to a capability registered in internal/reporting/prompts.go.
+	AnthropicModelReport        string
+	AnthropicModelPlan          string
+	AnthropicModelProgress      string
+	AnthropicModelProfileEvolve string
+	AnthropicModelProfilePatch  string
 
 	// Server
 	ServerAddr         string
@@ -27,6 +34,10 @@ type Config struct {
 	DatabasePath       string
 	FITFilesPath       string
 	AthleteProfilePath string
+	// PromptsPath is the directory scanned for prompt overrides (per-capability
+	// .md files matching the filenames in internal/reporting/prompts_defaults.go).
+	// Empty means "no overrides — always use baked-in defaults" (handy for tests).
+	PromptsPath string
 
 	// MCP read-only API
 	// When non-empty, all /api/mcp/v1/* requests must carry
@@ -52,14 +63,20 @@ func Load() (*Config, error) {
 		TelegramBotToken: os.Getenv("TELEGRAM_BOT_TOKEN"),
 		TelegramChatID:   os.Getenv("TELEGRAM_CHAT_ID"),
 
-		AnthropicAPIKey: os.Getenv("ANTHROPIC_API_KEY"),
-		AnthropicModel:  envOrDefault("ANTHROPIC_MODEL", "claude-sonnet-4-20250514"),
+		AnthropicAPIKey:             os.Getenv("ANTHROPIC_API_KEY"),
+		AnthropicModel:              envOrDefault("ANTHROPIC_MODEL", "claude-sonnet-4-20250514"),
+		AnthropicModelReport:        os.Getenv("ANTHROPIC_MODEL_REPORT"),
+		AnthropicModelPlan:          os.Getenv("ANTHROPIC_MODEL_PLAN"),
+		AnthropicModelProgress:      os.Getenv("ANTHROPIC_MODEL_PROGRESS"),
+		AnthropicModelProfileEvolve: os.Getenv("ANTHROPIC_MODEL_PROFILE_EVOLVE"),
+		AnthropicModelProfilePatch:  os.Getenv("ANTHROPIC_MODEL_PROFILE_PATCH"),
 
 		ServerAddr:         envOrDefault("SERVER_ADDR", ":8080"),
 		BaseURL:            os.Getenv("BASE_URL"),
 		DatabasePath:       envOrDefault("DATABASE_PATH", "/data/cycling.db"),
 		FITFilesPath:       envOrDefault("FIT_FILES_PATH", "/data/fit_files/"),
 		AthleteProfilePath: envOrDefault("ATHLETE_PROFILE_PATH", "/data/athlete-profile.md"),
+		PromptsPath:        envOrDefault("PROMPTS_PATH", "/data/prompts"),
 
 		MCPAPIKey: os.Getenv("MCP_API_KEY"),
 

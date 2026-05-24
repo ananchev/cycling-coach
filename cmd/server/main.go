@@ -74,8 +74,25 @@ func main() {
 		slog.Info("wyze: disabled (WYZE_SIDECAR_URL not set)")
 	}
 
-	claudeProvider := reporting.NewClaudeProvider(cfg.AnthropicAPIKey, cfg.AnthropicModel)
-	orch := reporting.NewOrchestrator(db.DB(), cfg.AthleteProfilePath, claudeProvider)
+	// Prompt loader: must be installed before any Claude call so /data/prompts
+	// overrides apply globally — including in the MCP block-context handler and
+	// the admin Prompts tab, which don't go through Orchestrator.
+	promptLoader := reporting.NewPromptLoader(cfg.PromptsPath)
+	reporting.SetDefaultPromptLoader(promptLoader)
+	slog.Info("prompts: loader initialised", "dir", cfg.PromptsPath,
+		"overrides_in_use", countOverrides(promptLoader))
+
+	claudeProvider := reporting.NewClaudeProvider(cfg.AnthropicAPIKey, cfg.AnthropicModel).
+		WithPromptLoader(promptLoader).
+		WithModelOverrides(map[reporting.Capability]string{
+			reporting.CapReport:        cfg.AnthropicModelReport,
+			reporting.CapPlan:          cfg.AnthropicModelPlan,
+			reporting.CapProgress:      cfg.AnthropicModelProgress,
+			reporting.CapProfileEvolve: cfg.AnthropicModelProfileEvolve,
+			reporting.CapProfilePatch:  cfg.AnthropicModelProfilePatch,
+		})
+	orch := reporting.NewOrchestrator(db.DB(), cfg.AthleteProfilePath, claudeProvider).
+		WithPromptLoader(promptLoader)
 
 	// Telegram: optional — disabled when bot token or chat ID is absent.
 	var deliverySvc *reporting.DeliveryService
@@ -149,6 +166,20 @@ func main() {
 	if err := srv.Shutdown(ctx); err != nil {
 		slog.Error("server shutdown", "err", err)
 	}
+}
+
+// countOverrides counts how many of the registered prompt slots are currently
+// being served from a file under PROMPTS_PATH rather than the baked-in default.
+// Used for a single startup-log line so the operator can see at a glance
+// whether overrides are picking up.
+func countOverrides(l *reporting.PromptLoader) int {
+	n := 0
+	for _, t := range l.List() {
+		if t.Source == reporting.SourceOverride {
+			n++
+		}
+	}
+	return n
 }
 
 // seedAthleteConfig populates athlete_config with defaults on first startup.

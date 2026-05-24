@@ -28,15 +28,16 @@ type PatchProfileResult struct {
 //   - "## Last Updated" — sets today's date
 //
 // The full profile is NOT rewritten; only these three sections are patched.
-func PatchProfile(ctx context.Context, profilePath string, provider *ClaudeProvider, reportNarrative string, weekMetrics WeekMetrics) (*PatchProfileResult, error) {
+// A nil loader falls back to the process-wide default loader.
+func PatchProfile(ctx context.Context, profilePath string, provider *ClaudeProvider, loader *PromptLoader, reportNarrative string, weekMetrics WeekMetrics) (*PatchProfileResult, error) {
 	currentProfile, err := os.ReadFile(profilePath)
 	if err != nil {
 		return nil, fmt.Errorf("reporting.PatchProfile: read profile: %w", err)
 	}
 
-	prompt := buildPatchPrompt(string(currentProfile), reportNarrative, weekMetrics)
+	prompt := buildPatchPrompt(loader, string(currentProfile), reportNarrative, weekMetrics)
 
-	rawJSON, err := provider.CallRaw(ctx, "", prompt)
+	rawJSON, err := provider.callRawFor(ctx, CapProfilePatch, "", prompt)
 	if err != nil {
 		return nil, fmt.Errorf("reporting.PatchProfile: call Claude: %w", err)
 	}
@@ -79,43 +80,18 @@ type WeekMetrics struct {
 	AvgDrift   float64
 }
 
-func buildPatchPrompt(currentProfile, reportNarrative string, m WeekMetrics) string {
-	return fmt.Sprintf(`You are updating a cycling athlete profile after a weekly training block was closed.
-
-Your task is to produce a small JSON patch for exactly three sections of the profile. Do NOT output the full profile — only the JSON object described below.
-
-## Current athlete profile
-
-%s
-
-## Just-generated weekly report narrative
-
-%s
-
-## Raw week metrics
-
-- Week ending: %s
-- Total TSS: %.0f
-- Key session: %s
-- Average HR drift: %.1f%%
-
-## Instructions
-
-Produce a JSON object with exactly three fields:
-
-1. "recent_weeks_row": A single markdown table row to append to the "## Recent training weeks" table.
-   Format: "| <week ending date> | <TSS> | <key session summary> | <avg drift>%% | <brief note> |"
-   Keep the key session summary under 30 characters. The note should be a short forward-looking comment.
-
-2. "milestones": An object mapping milestone numbers (as strings "1" through "7") to their updated status.
-   Use "✅ Met" when the report data shows the milestone criteria were clearly achieved this week.
-   Use "⬜ Not yet" for milestones not yet met.
-   Use "🟡 Close" when the data shows the athlete is within reach but hasn't definitively hit the criterion.
-   Be conservative — only mark "✅ Met" when the evidence is unambiguous.
-
-3. "last_updated": Today's date in YYYY-MM-DD format.
-
-Respond with ONLY the JSON object. No explanation, no code fences, no preamble.`, currentProfile, reportNarrative, m.WeekEnding, m.TotalTSS, m.KeySession, m.AvgDrift)
+func buildPatchPrompt(loader *PromptLoader, currentProfile, reportNarrative string, m WeekMetrics) string {
+	if loader == nil {
+		loader = defaultPromptLoader
+	}
+	return loader.Render(CapProfilePatch, KindUser, map[string]string{
+		"current_profile":  currentProfile,
+		"report_narrative": reportNarrative,
+		"week_ending":      m.WeekEnding,
+		"total_tss":        fmt.Sprintf("%.0f", m.TotalTSS),
+		"key_session":      m.KeySession,
+		"avg_drift":        fmt.Sprintf("%.1f", m.AvgDrift),
+	})
 }
 
 // ApplyProfilePatch surgically replaces the three target sections in the profile.

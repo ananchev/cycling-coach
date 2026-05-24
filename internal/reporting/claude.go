@@ -8,23 +8,31 @@ import (
 	"io"
 	"net/http"
 	"strings"
+
+	"cycling-coach/internal/storage"
 )
 
 const claudeAPIVersion = "2023-06-01"
+const defaultClaudeModel = "claude-sonnet-4-20250514"
 
 // ClaudeProvider calls the Anthropic Messages API to generate coaching content.
+// modelFor lets each Capability pick its own model via env override; the
+// default model is used when a capability has no override registered.
 type ClaudeProvider struct {
-	apiKey  string
-	model   string
-	baseURL string // injectable for tests; production value is https://api.anthropic.com
-	client  *http.Client
+	apiKey   string
+	model    string                 // global default — used when modelFor has no entry
+	modelFor map[Capability]string  // per-capability overrides
+	loader   *PromptLoader          // optional; nil falls back to defaultPromptLoader
+	baseURL  string                 // injectable for tests; production value is https://api.anthropic.com
+	client   *http.Client
 }
 
 // NewClaudeProvider creates a ClaudeProvider using the given API key and model.
-// model defaults to claude-sonnet-4-20250514 when empty.
+// model defaults to claude-sonnet-4-20250514 when empty. The returned provider
+// has no per-capability overrides — wire them via WithModelOverrides if needed.
 func NewClaudeProvider(apiKey, model string) *ClaudeProvider {
 	if model == "" {
-		model = "claude-sonnet-4-20250514"
+		model = defaultClaudeModel
 	}
 	return &ClaudeProvider{
 		apiKey:  apiKey,
@@ -34,20 +42,65 @@ func NewClaudeProvider(apiKey, model string) *ClaudeProvider {
 	}
 }
 
+// WithModelOverrides returns the provider for chaining after attaching a set
+// of capability→model overrides. Empty/zero entries are dropped so the global
+// default keeps applying to capabilities the caller didn't pin.
+func (p *ClaudeProvider) WithModelOverrides(overrides map[Capability]string) *ClaudeProvider {
+	if len(overrides) == 0 {
+		return p
+	}
+	if p.modelFor == nil {
+		p.modelFor = make(map[Capability]string, len(overrides))
+	}
+	for cap, m := range overrides {
+		if m == "" {
+			continue
+		}
+		p.modelFor[cap] = m
+	}
+	return p
+}
+
+// WithPromptLoader attaches a loader. The loader is used by Generate (which
+// invokes BuildPromptWith) so a request goes through the same override
+// pipeline the orchestrator persists.
+func (p *ClaudeProvider) WithPromptLoader(loader *PromptLoader) *ClaudeProvider {
+	p.loader = loader
+	return p
+}
+
+// ModelFor returns the model name this provider will use for cap, falling
+// back to the global default when no override is registered.
+func (p *ClaudeProvider) ModelFor(cap Capability) string {
+	if p == nil {
+		return ""
+	}
+	if m, ok := p.modelFor[cap]; ok && m != "" {
+		return m
+	}
+	return p.model
+}
+
 // NewClaudeProviderForTest creates a ClaudeProvider that targets a custom base URL.
 // Intended for use in tests only.
 func NewClaudeProviderForTest(apiKey, baseURL string, client *http.Client) *ClaudeProvider {
-	return &ClaudeProvider{apiKey: apiKey, model: "claude-sonnet-4-20250514", baseURL: baseURL, client: client}
+	return &ClaudeProvider{apiKey: apiKey, model: defaultClaudeModel, baseURL: baseURL, client: client}
 }
 
-// Generate calls the Claude API with the athlete profile as the system prompt
-// and the assembled ride/notes data as the user message.
-// It expects Claude to respond with a JSON object {"summary":"...","narrative":"..."}.
+// Generate calls the Claude API for a report/plan. Picks the model based on
+// input.Type (report → CapReport, plan → CapPlan) so per-capability overrides
+// apply. The user prompt is rendered via the provider's PromptLoader so admin
+// overrides take effect here too.
 func (p *ClaudeProvider) Generate(ctx context.Context, input *ReportInput) (*ReportOutput, error) {
-	prompt := BuildPrompt(input)
+	prompt := BuildPromptWith(p.loader, input)
+
+	cap := CapPlan
+	if input.Type == storage.ReportTypeWeeklyReport {
+		cap = CapReport
+	}
 
 	reqBody := claudeRequest{
-		Model:     p.model,
+		Model:     p.ModelFor(cap),
 		MaxTokens: 4096,
 		System:    input.AthleteProfile,
 		Messages: []claudeMessage{
@@ -102,10 +155,23 @@ func (p *ClaudeProvider) Generate(ctx context.Context, input *ReportInput) (*Rep
 
 // CallRaw calls the Claude API with the given system and user prompts and returns
 // the raw text response. Unlike Generate it does not expect or parse JSON —
-// used for free-form generation such as profile evolution.
+// used for free-form generation such as profile evolution. Uses the provider's
+// global default model; callers that want per-capability model selection should
+// use callRawFor (package-internal).
 func (p *ClaudeProvider) CallRaw(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	return p.callRawWithModel(ctx, p.model, systemPrompt, userPrompt)
+}
+
+// callRawFor is the per-capability variant of CallRaw used by progress /
+// profile-evolve / profile-patch flows. Each picks the model registered for
+// its capability.
+func (p *ClaudeProvider) callRawFor(ctx context.Context, cap Capability, systemPrompt, userPrompt string) (string, error) {
+	return p.callRawWithModel(ctx, p.ModelFor(cap), systemPrompt, userPrompt)
+}
+
+func (p *ClaudeProvider) callRawWithModel(ctx context.Context, model, systemPrompt, userPrompt string) (string, error) {
 	reqBody := claudeRequest{
-		Model:     p.model,
+		Model:     model,
 		MaxTokens: 4096,
 		System:    systemPrompt,
 		Messages:  []claudeMessage{{Role: "user", Content: userPrompt}},
