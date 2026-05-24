@@ -430,10 +430,19 @@ func Compute(p *fitpkg.ParsedFIT, z ZoneConfig) ComputedMetrics {
 	m.NormalizedPower = fitpkg.NormalizedPower(p.Records)
 
 	// Intensity Factor and TSS.
+	// TSS is a *training-load* measure, so it must use the active (timer) time —
+	// the elapsed total includes pauses (lunch breaks, autopause at lights) and
+	// would otherwise inflate TSS dramatically. activeSec comes from the FIT
+	// pause events when available, falls back to the device's TotalTimerTime,
+	// and finally to elapsed if neither is present (see fit.resolveActiveSec).
 	if z.FTPWatts > 0 && m.NormalizedPower > 0 {
 		m.IntensityFactor = m.NormalizedPower / float64(z.FTPWatts)
-		if durationSec > 0 {
-			m.TSS = (durationSec * m.NormalizedPower * m.IntensityFactor) / (float64(z.FTPWatts) * 3600) * 100
+		activeSec := p.Session.ActiveSec
+		if activeSec <= 0 {
+			activeSec = durationSec
+		}
+		if activeSec > 0 {
+			m.TSS = (activeSec * m.NormalizedPower * m.IntensityFactor) / (float64(z.FTPWatts) * 3600) * 100
 		}
 	}
 

@@ -11,6 +11,7 @@ import (
 	"github.com/muktihari/fit/profile/basetype"
 	"github.com/muktihari/fit/profile/filedef"
 	"github.com/muktihari/fit/profile/mesgdef"
+	"github.com/muktihari/fit/profile/typedef"
 )
 
 // Record represents one data point from the FIT file (typically 1 Hz).
@@ -23,11 +24,24 @@ type Record struct {
 	SpeedMS   float64 // m/s
 }
 
+// PauseInterval is one [Start, End) window during which the timer was stopped
+// (e.g. autopause at a traffic light, or manual pause for lunch). The interval
+// is half-open: a record whose timestamp is in [Start, End) is inside the pause.
+type PauseInterval struct {
+	Start time.Time
+	End   time.Time
+}
+
+// Duration returns the length of the pause in seconds.
+func (p PauseInterval) Duration() time.Duration { return p.End.Sub(p.Start) }
+
 // Session holds the FIT session-level summary.
 type Session struct {
 	StartTime       time.Time
 	DurationSec     float64 // total elapsed time (includes pauses)
 	TimerSec        float64 // active timer time (excludes pauses)
+	ActiveSec       float64 // active time used for load calculations (TSS); derived from Pauses, or falls back to TimerSec / DurationSec
+	Pauses          []PauseInterval
 	DistanceM       float64
 	Calories        uint16
 	AvgHR           uint8
@@ -80,12 +94,92 @@ func buildParsedFIT(act *filedef.Activity) *ParsedFIT {
 		out.Session = convertSession(act.Sessions[0])
 	}
 
+	// Extract pause windows from FIT timer events. When the device emitted
+	// explicit Stop/Start pairs we get exact pause boundaries; when it didn't,
+	// Pauses stays nil and downstream code falls back to TimerSec.
+	out.Session.Pauses = extractPauses(act.Events)
+	out.Session.ActiveSec = resolveActiveSec(out.Session)
+
+	// Drop any record whose timestamp lands inside a pause window — a safety
+	// net for devices that keep streaming records during pause (zero / sensor
+	// noise). Devices that stop emitting during pause leave a timestamp gap,
+	// which this filter is a no-op against.
 	out.Records = make([]Record, 0, len(act.Records))
 	for _, r := range act.Records {
+		if insidePause(r.Timestamp, out.Session.Pauses) {
+			continue
+		}
 		out.Records = append(out.Records, convertRecord(r))
 	}
 
 	return out
+}
+
+// extractPauses turns the FIT event log into ordered [Stop, NextStart) windows.
+// Only Event=Timer messages count; non-timer events (lap, calibration, …) are
+// ignored. A trailing Stop with no matching resume — the natural session end —
+// is dropped because it isn't a pause.
+func extractPauses(events []*mesgdef.Event) []PauseInterval {
+	if len(events) == 0 {
+		return nil
+	}
+	var pauses []PauseInterval
+	var pendingStop time.Time
+	havePendingStop := false
+	for _, ev := range events {
+		if ev == nil || ev.Event != typedef.EventTimer {
+			continue
+		}
+		switch ev.EventType {
+		case typedef.EventTypeStop, typedef.EventTypeStopAll,
+			typedef.EventTypeStopDisable, typedef.EventTypeStopDisableAll:
+			// Take the first stop until we see the matching start; collapsing
+			// adjacent stops (Wahoo sometimes emits both Stop and StopAll at
+			// session end) avoids zero-length pauses.
+			if !havePendingStop {
+				pendingStop = ev.Timestamp
+				havePendingStop = true
+			}
+		case typedef.EventTypeStart:
+			if havePendingStop && ev.Timestamp.After(pendingStop) {
+				pauses = append(pauses, PauseInterval{Start: pendingStop, End: ev.Timestamp})
+			}
+			havePendingStop = false
+		}
+	}
+	return pauses
+}
+
+// resolveActiveSec picks the most trustworthy active-time figure for load math.
+// Order of preference: (1) elapsed − sum(pauseDurations) when we extracted
+// pauses, since that matches the records that survive insidePause filtering;
+// (2) the device's own TotalTimerTime; (3) elapsed as a last resort.
+func resolveActiveSec(s Session) float64 {
+	if len(s.Pauses) > 0 && s.DurationSec > 0 {
+		var paused float64
+		for _, p := range s.Pauses {
+			paused += p.Duration().Seconds()
+		}
+		active := s.DurationSec - paused
+		if active > 0 {
+			return active
+		}
+	}
+	if s.TimerSec > 0 {
+		return s.TimerSec
+	}
+	return s.DurationSec
+}
+
+// insidePause reports whether ts falls inside any pause window. The window is
+// half-open [Start, End), so a record at the resume instant counts as active.
+func insidePause(ts time.Time, pauses []PauseInterval) bool {
+	for _, p := range pauses {
+		if !ts.Before(p.Start) && ts.Before(p.End) {
+			return true
+		}
+	}
+	return false
 }
 
 func convertSession(s *mesgdef.Session) Session {

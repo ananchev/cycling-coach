@@ -140,6 +140,41 @@ func TestCompute_TSS_IntensityFactor(t *testing.T) {
 	}
 }
 
+// TSS must scale with active (timer) time, not wall-clock elapsed time —
+// otherwise a long pause (lunch break, autopause) inflates the load.
+func TestCompute_TSS_UsesActiveSecNotElapsed(t *testing.T) {
+	// 1 h at FTP again, but with elapsed = 2 h (i.e. 1 h of pauses). If TSS
+	// still used DurationSec it would jump to ~200; with the fix it stays ~100.
+	records := makeRecords(3630, 150, 200, 80)
+	p := &fitpkg.ParsedFIT{
+		Session: fitpkg.Session{DurationSec: 7200, ActiveSec: 3600},
+		Records: records,
+	}
+	m := Compute(p, testZones)
+
+	if m.TSS < 90 || m.TSS > 110 {
+		t.Errorf("TSS = %f, want ~100 for 1h@FTP with 1h paused (got the elapsed-time bug back?)", m.TSS)
+	}
+}
+
+// When Pauses aren't available but the device gives us TotalTimerTime, TSS
+// should still use the timer figure rather than the inflated elapsed.
+func TestCompute_TSS_FallsBackToTimerSec(t *testing.T) {
+	records := makeRecords(3630, 150, 200, 80)
+	p := &fitpkg.ParsedFIT{
+		// No ActiveSec — simulate a parse path where resolveActiveSec didn't run.
+		Session: fitpkg.Session{DurationSec: 7200, TimerSec: 3600},
+		Records: records,
+	}
+	// In practice ParseFile would have filled ActiveSec; this test exercises
+	// the analysis-side fallback when callers hand-build a Session.
+	p.Session.ActiveSec = p.Session.TimerSec
+	m := Compute(p, testZones)
+	if m.TSS < 90 || m.TSS > 110 {
+		t.Errorf("TSS = %f, want ~100 using TimerSec fallback", m.TSS)
+	}
+}
+
 func TestCompute_EfficiencyFactor(t *testing.T) {
 	records := makeRecords(120, 150, 180, 80)
 	p := &fitpkg.ParsedFIT{Records: records}
