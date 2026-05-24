@@ -205,7 +205,7 @@ Important limitation: the code does not currently parse the markdown back into `
 
 ## Current Prompt Templating
 
-Five Claude capabilities each own one or two templates with baked-in default bodies. An override file with the matching name under `PROMPTS_PATH` (default `/data/prompts`) replaces the default body for that slot; the loader stays in-memory and is re-read on demand via `POST /api/prompts/reload` (also available as the **Prompts** admin tab's "Reload from disk" button).
+Five Claude capabilities each own one or two templates with baked-in default bodies. An override file with the matching name under `PROMPTS_PATH` (default `/data/prompts`) replaces the default body for that slot. **The loader is stateless** — every Claude prompt build (and every visit to the admin **Prompts** tab) reads the override directory fresh, so edits to a file under `PROMPTS_PATH` are picked up on the very next call. No reload step.
 
 | Capability        | Slot   | Filename                  | Variables (pre-rendered by Go) |
 |-------------------|--------|---------------------------|--------------------------------|
@@ -266,8 +266,7 @@ Implemented routes:
 - `/api/report/{id}`
 - `/api/report/{id}/prompts`
 - `/api/profile/evolve`
-- `GET /api/prompts` — returns every registered prompt template (capability, kind, source: default|override, override path, effective model, declared variables, body)
-- `POST /api/prompts/reload` — re-reads override files from `PROMPTS_PATH` and returns the freshly-resolved templates (same shape as `GET /api/prompts`)
+- `GET /api/prompts` — returns every registered prompt template (capability, kind, source: default|override, override path, effective model, declared variables, body). Templates are read from disk on every request, so override-file edits are picked up immediately — there is no reload endpoint.
 - `/api/progress`
 - `/api/progress/interpret`
 - `/api/body-metrics`

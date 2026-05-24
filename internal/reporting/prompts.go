@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"sync"
 )
 
 // Capability names every distinct Claude call the app makes. Each capability
@@ -72,73 +71,65 @@ type promptDef struct {
 //  1. <Dir>/<filename> when present  → Source = SourceOverride
 //  2. baked-in default               → Source = SourceDefault
 //
-// Use Reload after editing override files on disk; the loader caches results
-// otherwise so a hot path doesn't stat the filesystem on every request.
+// The loader is stateless: every Get reads the override file from disk. Claude
+// API calls take seconds, so the cost of stat+read on a small markdown file is
+// negligible compared to caching invalidation logic (and the OS page cache
+// makes repeat reads cheap). Edits to an override file therefore take effect
+// on the very next request — no reload step.
 type PromptLoader struct {
-	dir   string
-	defs  []promptDef
-	mu    sync.RWMutex
-	cache map[string]Template // key = string(cap)+":"+string(kind)
+	dir       string
+	defsByKey map[string]promptDef // key = string(cap)+":"+string(kind)
 }
 
 // NewPromptLoader returns a loader rooted at dir. An empty dir disables
 // overrides — every Get returns the baked-in default.
 func NewPromptLoader(dir string) *PromptLoader {
-	l := &PromptLoader{dir: dir, defs: builtinPromptDefs()}
-	l.Reload()
-	return l
+	defs := builtinPromptDefs()
+	byKey := make(map[string]promptDef, len(defs))
+	for _, d := range defs {
+		byKey[promptKey(d.Capability, d.Kind)] = d
+	}
+	return &PromptLoader{dir: dir, defsByKey: byKey}
 }
 
 // Dir returns the override directory the loader is reading from. Empty when
 // overrides are disabled.
 func (l *PromptLoader) Dir() string { return l.dir }
 
-// Reload re-reads override files from disk. Safe to call at runtime — readers
-// take an RLock while Reload swaps the cache under a write lock.
-func (l *PromptLoader) Reload() {
-	next := make(map[string]Template, len(l.defs))
-	for _, def := range l.defs {
-		t := Template{
-			Capability: def.Capability,
-			Kind:       def.Kind,
-			Filename:   def.Filename,
-			Source:     SourceDefault,
-			Body:       def.Default,
-			Variables:  def.Variables,
-		}
-		if l.dir != "" {
-			path := filepath.Join(l.dir, def.Filename)
-			data, err := os.ReadFile(path)
-			switch {
-			case err == nil:
-				t.Body = string(data)
-				t.Source = SourceOverride
-				t.Path = path
-			case errors.Is(err, fs.ErrNotExist):
-				// fine — keep default
-			default:
-				slog.Warn("reporting.PromptLoader: reading override failed; using default",
-					"path", path, "err", err)
-			}
-		}
-		next[promptKey(def.Capability, def.Kind)] = t
-	}
-	l.mu.Lock()
-	l.cache = next
-	l.mu.Unlock()
-}
-
 // Get returns the active template for the given slot. A capability that has
 // no template registered (e.g. asking for KindSystem on a user-only capability)
 // returns a zero Template with empty Body — callers should treat that as "no
 // system prompt", not an error.
 func (l *PromptLoader) Get(cap Capability, kind Kind) Template {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if t, ok := l.cache[promptKey(cap, kind)]; ok {
+	def, ok := l.defsByKey[promptKey(cap, kind)]
+	if !ok {
+		return Template{Capability: cap, Kind: kind, Source: SourceDefault}
+	}
+	t := Template{
+		Capability: def.Capability,
+		Kind:       def.Kind,
+		Filename:   def.Filename,
+		Source:     SourceDefault,
+		Body:       def.Default,
+		Variables:  def.Variables,
+	}
+	if l.dir == "" {
 		return t
 	}
-	return Template{Capability: cap, Kind: kind, Source: SourceDefault}
+	path := filepath.Join(l.dir, def.Filename)
+	data, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		t.Body = string(data)
+		t.Source = SourceOverride
+		t.Path = path
+	case errors.Is(err, fs.ErrNotExist):
+		// fine — keep default
+	default:
+		slog.Warn("reporting.PromptLoader: reading override failed; using default",
+			"path", path, "err", err)
+	}
+	return t
 }
 
 // Render returns the template body with {{var}} placeholders substituted.
@@ -149,13 +140,12 @@ func (l *PromptLoader) Render(cap Capability, kind Kind, vars map[string]string)
 }
 
 // List returns every registered template, ordered by capability then kind, for
-// the admin UI.
+// the admin UI. Each entry is resolved through Get so the override flag and
+// path reflect the filesystem state at this exact moment.
 func (l *PromptLoader) List() []Template {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	out := make([]Template, 0, len(l.cache))
-	for _, t := range l.cache {
-		out = append(out, t)
+	out := make([]Template, 0, len(l.defsByKey))
+	for _, def := range l.defsByKey {
+		out = append(out, l.Get(def.Capability, def.Kind))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Capability != out[j].Capability {

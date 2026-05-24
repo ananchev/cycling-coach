@@ -60,8 +60,7 @@ endpoints see [`mcp-api.md`](mcp-api.md).
 
 | Method | Route | Description |
 |--------|-------|-------------|
-| `GET` | `/api/prompts` | List every registered prompt template with the active body, override status, override file path, declared variables, and the Anthropic model the capability will use |
-| `POST` | `/api/prompts/reload` | Re-read override files from `PROMPTS_PATH` and return the freshly-resolved templates (same body shape as `GET /api/prompts`) |
+| `GET` | `/api/prompts` | List every registered prompt template with the active body, override status, override file path, declared variables, and the Anthropic model the capability will use. Templates are re-read from disk on every request, so override-file edits show up on the next call — there is no separate reload endpoint. |
 
 Each item in the response carries:
 
@@ -78,7 +77,7 @@ Each item in the response carries:
 }
 ```
 
-Both endpoints are powered by `internal/web/prompts.go` and are visible in the admin UI under the **Prompts** tab.
+The endpoint is powered by `internal/web/prompts.go` and is visible in the admin UI under the **Prompts** tab.
 
 ### Notes
 

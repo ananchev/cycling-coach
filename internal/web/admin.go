@@ -462,10 +462,7 @@ var adminTmpl = template.Must(template.New("admin").Funcs(template.FuncMap{
 <div class="tab-pane{{if eq .ActiveTab "prompts"}} active{{end}}" id="tab-prompts">
 <div class="card">
   <h2>Prompt templates &nbsp;<span id="prompts-dir-badge" style="font-size:.78rem;font-weight:400;color:#6b7280"></span></h2>
-  <p class="hint" style="margin-bottom:12px">View-only. Each capability has a baked-in default plus an optional override file under <code>PROMPTS_PATH</code>. Drop a matching <code>.md</code> file in that directory to override; the next request will pick it up after you click <strong>Reload</strong>. Per-capability Anthropic model overrides are set via env vars (<code>ANTHROPIC_MODEL_REPORT</code>, <code>_PLAN</code>, <code>_PROGRESS</code>, <code>_PROFILE_EVOLVE</code>, <code>_PROFILE_PATCH</code>).</p>
-  <div style="display:flex;gap:8px;margin-bottom:12px">
-    <button id="prompts-reload-btn" onclick="reloadPrompts()"><span class="spinner" id="prompts-reload-spin"></span>Reload from disk</button>
-  </div>
+  <p class="hint" style="margin-bottom:12px">View-only. Each capability has a baked-in default plus an optional override file under <code>PROMPTS_PATH</code>. Drop a matching <code>.md</code> file in that directory and the next Claude call (and the next time you open this tab) picks it up automatically — no reload step. Per-capability Anthropic model overrides are set via env vars (<code>ANTHROPIC_MODEL_REPORT</code>, <code>_PLAN</code>, <code>_PROGRESS</code>, <code>_PROFILE_EVOLVE</code>, <code>_PROFILE_PATCH</code>).</p>
   <div id="prompts-list"></div>
 </div>
 </div><!-- /tab-prompts -->
@@ -1174,32 +1171,16 @@ if (document.getElementById('tab-prompts') && document.getElementById('tab-promp
 }
 
 // --- prompts tab ---
-var promptsLoaded = false;
-function loadPrompts(forceReload) {
-  if (promptsLoaded && !forceReload) return;
-  promptsLoaded = true;
+// Always re-fetch when the tab is opened: the loader reads override files
+// on every Get, so showing stale UI data would contradict the actual prompt
+// state used by Claude calls.
+function loadPrompts() {
   fetch('/api/prompts').then(function(r) {
     if (!r.ok) throw new Error('Failed to load prompts (status ' + r.status + ')');
     return r.json();
   }).then(renderPrompts).catch(function(e) {
     document.getElementById('prompts-list').innerHTML = '<div style="color:#b91c1c">' + escapeHTML(e.toString()) + '</div>';
   });
-}
-
-async function reloadPrompts() {
-  var btn = document.getElementById('prompts-reload-btn');
-  var spin = document.getElementById('prompts-reload-spin');
-  btn.disabled = true; spin.style.display = 'inline-block';
-  try {
-    var r = await fetch('/api/prompts/reload', {method: 'POST'});
-    if (!r.ok) throw new Error('Reload failed (status ' + r.status + ')');
-    var data = await r.json();
-    renderPrompts(data);
-  } catch (e) {
-    document.getElementById('prompts-list').innerHTML = '<div style="color:#b91c1c">' + escapeHTML(e.toString()) + '</div>';
-  } finally {
-    btn.disabled = false; spin.style.display = 'none';
-  }
 }
 
 function renderPrompts(data) {

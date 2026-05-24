@@ -27,9 +27,10 @@ type promptsListEntry struct {
 }
 
 // promptsListHandler returns the currently-resolved templates plus the model
-// that will be invoked for each capability. View-only: the body comes from
-// either a /data/prompts override or the baked-in default, indicated by
-// Source. The UI uses Source to render the override badge.
+// that will be invoked for each capability. View-only: the body is read
+// fresh from the override directory on every request (or the baked-in
+// default when no override is present), so edits to a file under
+// PROMPTS_PATH appear on the very next refresh — no reload step.
 func promptsListHandler(orch *reporting.Orchestrator) http.HandlerFunc {
 	return func(w http.ResponseWriter, _ *http.Request) {
 		loader := orch.PromptLoader()
@@ -50,18 +51,6 @@ func promptsListHandler(orch *reporting.Orchestrator) http.HandlerFunc {
 		}
 
 		writeJSON(w, http.StatusOK, promptsResponse{Dir: loader.Dir(), Items: items})
-	}
-}
-
-// promptsReloadHandler re-reads override files from PROMPTS_PATH. Safe to call
-// at runtime — the loader swaps its cache under a write lock. Returns the
-// freshly-resolved templates so the UI can refresh in one round-trip.
-func promptsReloadHandler(orch *reporting.Orchestrator) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		loader := orch.PromptLoader()
-		loader.Reload()
-		slog.Info("prompts: reloaded from override directory", "dir", loader.Dir())
-		promptsListHandler(orch).ServeHTTP(w, r)
 	}
 }
 

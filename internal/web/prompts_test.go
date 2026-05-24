@@ -99,11 +99,13 @@ func TestPromptsList_FlagsOverridesAndModel(t *testing.T) {
 	}
 }
 
-func TestPromptsReload_PicksUpNewFile(t *testing.T) {
+// TestPromptsList_HotPickup confirms /api/prompts reflects override file
+// changes on the very next request — no reload endpoint, no caching.
+func TestPromptsList_HotPickup(t *testing.T) {
 	dir := t.TempDir()
 	orch := stubOrch(t, dir)
 
-	// Sanity: report/user defaults before the override exists.
+	// Before: defaults across the board.
 	rr := httptest.NewRecorder()
 	promptsListHandler(orch).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/prompts", nil))
 	var before promptsResponse
@@ -114,33 +116,29 @@ func TestPromptsReload_PicksUpNewFile(t *testing.T) {
 		}
 	}
 
-	// Drop the override file and POST /api/prompts/reload.
+	// Drop the override file; the next GET should reflect it immediately.
 	if err := os.WriteFile(filepath.Join(dir, "report_user.md"), []byte("NEW"), 0644); err != nil {
 		t.Fatalf("write override: %v", err)
 	}
 	rr = httptest.NewRecorder()
-	promptsReloadHandler(orch).ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/prompts/reload", nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("reload status = %d", rr.Code)
-	}
-
+	promptsListHandler(orch).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/api/prompts", nil))
 	var after promptsResponse
 	if err := json.Unmarshal(rr.Body.Bytes(), &after); err != nil {
-		t.Fatalf("decode after reload: %v", err)
+		t.Fatalf("decode after write: %v", err)
 	}
 	found := false
 	for _, it := range after.Items {
 		if it.Capability == "report" && it.Kind == "user" {
 			found = true
 			if it.Source != "override" {
-				t.Errorf("after reload, Source = %q, want override", it.Source)
+				t.Errorf("after write, Source = %q, want override (no reload should be needed)", it.Source)
 			}
 			if it.Body != "NEW" {
-				t.Errorf("after reload, Body = %q, want NEW", it.Body)
+				t.Errorf("after write, Body = %q, want NEW", it.Body)
 			}
 		}
 	}
 	if !found {
-		t.Error("report/user entry missing after reload")
+		t.Error("report/user entry missing after write")
 	}
 }

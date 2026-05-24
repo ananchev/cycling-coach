@@ -69,22 +69,34 @@ func TestPromptLoader_OverrideTakesPrecedence(t *testing.T) {
 	}
 }
 
-func TestPromptLoader_ReloadPicksUpNewFile(t *testing.T) {
+// TestPromptLoader_HotPickup locks in the read-per-call contract: once an
+// override file appears under the loader's dir, the very next Get reflects it
+// — no Reload step. Equally, removing the file makes Get fall back to the
+// baked-in default on the next call.
+func TestPromptLoader_HotPickup(t *testing.T) {
 	dir := t.TempDir()
 	l := NewPromptLoader(dir)
 	if l.Get(CapProfilePatch, KindUser).Source != SourceDefault {
 		t.Fatal("expected default before override is written")
 	}
-	if err := os.WriteFile(filepath.Join(dir, "profile_patch_user.md"), []byte("NEW {{week_ending}}"), 0644); err != nil {
+
+	overridePath := filepath.Join(dir, "profile_patch_user.md")
+	if err := os.WriteFile(overridePath, []byte("NEW {{week_ending}}"), 0644); err != nil {
 		t.Fatalf("write override: %v", err)
 	}
-	l.Reload()
 	got := l.Get(CapProfilePatch, KindUser)
 	if got.Source != SourceOverride {
-		t.Errorf("after Reload, Source = %q, want override", got.Source)
+		t.Errorf("after write, Source = %q, want override (no reload should be needed)", got.Source)
 	}
 	if !strings.HasPrefix(got.Body, "NEW") {
-		t.Errorf("after Reload, body = %q, want NEW…", got.Body)
+		t.Errorf("after write, body = %q, want NEW…", got.Body)
+	}
+
+	if err := os.Remove(overridePath); err != nil {
+		t.Fatalf("remove override: %v", err)
+	}
+	if got := l.Get(CapProfilePatch, KindUser); got.Source != SourceDefault {
+		t.Errorf("after remove, Source = %q, want default", got.Source)
 	}
 }
 

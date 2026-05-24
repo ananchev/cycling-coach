@@ -240,7 +240,7 @@ progress_analyses table (single saved interpretation + prompts)
 - body metrics support date filtering in the UI and backend
 - workout rows expose note-state icons plus summary/zone/timeseries actions
 - the Reports & Plans table is grouped by period: each row pairs the plan and the report sharing the same `week_start` side-by-side (`week_end` may differ when execution extended past the planned 7-day window — the row uses the report's end when present), with `—` shown when one side hasn't been generated yet
-- a **Prompts** admin tab lists every registered Claude prompt template (capability + system/user slot) showing the active body, whether it is the baked-in default or an override loaded from `PROMPTS_PATH`, the override file path when applicable, the Anthropic model the capability will use, and the declared template variables. A "Reload from disk" button calls `POST /api/prompts/reload` so edits to override files take effect without a restart.
+- a **Prompts** admin tab lists every registered Claude prompt template (capability + system/user slot) showing the active body, whether it is the baked-in default or an override loaded from `PROMPTS_PATH`, the override file path when applicable, the Anthropic model the capability will use, and the declared template variables. The loader is stateless — every Claude call and every visit to the tab reads the override directory fresh, so edits to a file under `PROMPTS_PATH` apply on the very next call without a reload step.
 
 ### Placeholder workout behavior
 
@@ -349,7 +349,6 @@ For the full route table with curl examples see [`docs/api.md`](docs/api.md).
 - `GET /api/report/{id}/prompts`
 - `POST /api/profile/evolve`
 - `GET /api/prompts`
-- `POST /api/prompts/reload`
 - `GET /api/progress`
 - `POST /api/progress/interpret`
 - `GET /api/body-metrics`
