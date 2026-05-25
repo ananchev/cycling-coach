@@ -459,6 +459,8 @@ The MCP server is a separate module with its own suite (OAuth token/PKCE/Bearer/
 cd mcp-server && go test ./...
 ```
 
+For full-stack local integration testing against `testdata/` while keeping the production hostnames (`coach.tonio.cc`, `mcp.tonio.cc`) — so claude.ai's existing connector exercises the local code — see `scripts/dev/README.md`. The launcher temporarily flips Nginx Proxy Manager's `forward_host` to the laptop, runs app + MCP + Wyze under a named `screen` session, and auto-reverts NPM on detach / exit (plus a remote `at`-scheduled watchdog as a crash-safety fallback). Settings live in `.env.dev` (gitignored) — see `.env.dev.example` for the shape.
+
 ## Cleanup Guidance
 
 When cleaning up docs or dead assets:
@@ -481,5 +483,6 @@ Documentation map (keep these in sync with code, code wins):
 - `mcp-server/cmd/smoketest/README.md` — end-to-end trust-chain smoke test
 - `MCP_SERVER_SPEC.md` — MCP design spec + work-package tracker
 - `wyze_sidecar/README.md` — sidecar API, config, rationale
+- `scripts/dev/README.md` — local integration-testing launcher (NPM flip + screen session); deploy notes for the NPM-host watchdog live in `scripts/dev/watchdog-deploy.md`
 
 When a section grows long or technical, prefer extracting it to the matching doc above and cross-linking, rather than expanding the user-facing README.

@@ -4,6 +4,10 @@ smoketest
 
 # Environment
 .env
+.env.dev
+
+# Local dev scratch (NPM rollback JSON written by scripts/dev/up.sh)
+tmp/
 
 # Data
 data/
