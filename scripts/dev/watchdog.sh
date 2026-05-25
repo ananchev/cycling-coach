@@ -2,7 +2,7 @@
 # scripts/dev/watchdog.sh — auto-revert NPM proxy upstreams to production.
 #
 # Installed once on the NPM host as /usr/local/bin/coach-dev-flip-prod
-# (see watchdog-deploy.md). `up.sh` schedules a one-shot invocation via
+# (see watchdog-deploy.md). `start-dev-stack.sh` schedules a one-shot invocation via
 # `at` on every dev session start; if the dev session exits cleanly the
 # at-job is cancelled (atrm). If the laptop crashes / loses network / is
 # closed, the at-job fires and reverts NPM unconditionally.
@@ -75,39 +75,28 @@ else
     | jq -r .token)"
 fi
 
-writable_only() {
-  jq '{domain_names, forward_scheme, forward_host, forward_port,
-       certificate_id, ssl_forced, hsts_enabled, hsts_subdomains,
-       http2_support, block_exploits, caching_enabled,
-       allow_websocket_upgrade, access_list_id, advanced_config,
-       meta, locations}'
-}
-
 revert() {
   local id="$1"
-  local orig cur body
-  orig="$(jq -r --arg id "$id" '.[$id] // empty' "$ROLLBACK_FILE")"
-  if [[ -z "$orig" ]]; then
+  local saved host nlocs
+  # New format (cycling-coach >= 2026-05-25): rollback values are full
+  # writable proxy objects, restored via wholesale PUT-back. This handles
+  # per-location forward_host overrides (e.g. proxy 10's /admin → prod).
+  saved="$(jq -c --arg id "$id" '.[$id] // empty' "$ROLLBACK_FILE")"
+  if [[ -z "$saved" || "$saved" == "null" ]]; then
     log "no rollback entry for proxy $id; skipping"
     return
   fi
+  host="$(echo "$saved" | jq -r '.forward_host // "?"')"
+  nlocs="$(echo "$saved" | jq '.locations | length // 0')"
 
   if (( DRY_RUN )); then
-    cur='{"domain_names":["dry.example"],"forward_scheme":"http","forward_host":"laptop","forward_port":8080,"certificate_id":0,"ssl_forced":true,"hsts_enabled":false,"hsts_subdomains":false,"http2_support":true,"block_exploits":true,"caching_enabled":false,"allow_websocket_upgrade":true,"access_list_id":0,"advanced_config":"","meta":{},"locations":[]}'
-  else
-    cur="$(curl -fsS "$NPM_BASE_URL/api/nginx/proxy-hosts/$id" \
-      -H "Authorization: Bearer $TOKEN")"
-  fi
-  body="$(echo "$cur" | writable_only | jq --arg h "$orig" '.forward_host = $h')"
-
-  if (( DRY_RUN )); then
-    log "DRY-RUN: would PUT proxy $id → $orig"
+    log "DRY-RUN: would PUT proxy $id → $host (incl. $nlocs locations)"
   else
     curl -fsS -X PUT "$NPM_BASE_URL/api/nginx/proxy-hosts/$id" \
       -H "Authorization: Bearer $TOKEN" \
       -H 'Content-Type: application/json' \
-      -d "$body" >/dev/null
-    log "reverted proxy $id → $orig"
+      -d "$saved" >/dev/null
+    log "reverted proxy $id → $host (incl. $nlocs locations)"
   fi
 }
 

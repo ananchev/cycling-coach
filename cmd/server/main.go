@@ -38,6 +38,8 @@ func main() {
 		logBroadcaster,
 	)))
 
+	slog.Info("runtime: app_env resolved", "app_env", cfg.AppEnv)
+
 	db, err := storage.Open(cfg.DatabasePath)
 	if err != nil {
 		slog.Error("storage.Open", "err", err)

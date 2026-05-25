@@ -60,7 +60,7 @@ func TestAdminHandler_RendersWyzeRecordsTable(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/admin?tab=wyze", nil)
 	rr := httptest.NewRecorder()
-	adminHandler(db)(rr, req)
+	adminHandler(db, "")(rr, req)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rr.Code)
@@ -98,7 +98,7 @@ func TestAdminHandler_RendersEmptyWyzeRecordsTableState(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/admin?tab=wyze", nil)
 	rr := httptest.NewRecorder()
-	adminHandler(store.DB())(rr, req)
+	adminHandler(store.DB(), "")(rr, req)
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rr.Code)

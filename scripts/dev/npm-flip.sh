@@ -88,56 +88,87 @@ cmd_status() {
   require NPM_COACH_PROXY_ID NPM_MCP_PROXY_ID
   for id in "$NPM_COACH_PROXY_ID" "$NPM_MCP_PROXY_ID"; do
     cur="$(read_proxy "$token" "$id")"
-    echo "$cur" | jq -r '"proxy \(.id) [\(.domain_names|join(","))] → \(.forward_scheme)://\(.forward_host):\(.forward_port)"'
+    echo "$cur" | jq -r '
+      "proxy \(.id) [\(.domain_names|join(","))] → \(.forward_scheme)://\(.forward_host):\(.forward_port)",
+      (.locations[]? | "  loc \(.path) → \(.forward_scheme)://\(.forward_host):\(.forward_port)")
+    '
   done
+}
+
+# Build the "flipped to laptop" version of a proxy: top-level forward_host
+# AND every location's forward_host point at the laptop. NPM matches per-
+# location rules before falling through to the default, so flipping only
+# the default leaks any /admin-like override straight back at prod.
+flip_to_laptop_ip() {
+  local writable="$1" ip="$2"
+  echo "$writable" | jq --arg ip "$ip" '
+    .forward_host = $ip
+    | .locations = ((.locations // []) | map(.forward_host = $ip))
+  '
 }
 
 cmd_laptop() {
   local ip="${1:-}"
   [[ -n "$ip" ]] || die "usage: npm-flip.sh laptop <ip>"
 
-  local token coach mcp body
+  local token coach mcp coach_w mcp_w body
   token="$(get_token)"
   require NPM_COACH_PROXY_ID NPM_MCP_PROXY_ID
 
   coach="$(read_proxy "$token" "$NPM_COACH_PROXY_ID")"
   mcp="$(read_proxy "$token" "$NPM_MCP_PROXY_ID")"
 
+  # Save the FULL writable proxy state pre-flip — restore is a wholesale
+  # PUT-back of the saved object, so any custom advanced_config or
+  # per-location overrides round-trip safely.
+  coach_w="$(echo "$coach" | writable_only)"
+  mcp_w="$(echo "$mcp" | writable_only)"
+
   mkdir -p "$(dirname "$ROLLBACK_FILE")"
   jq -n \
     --arg coach_id "$NPM_COACH_PROXY_ID" \
     --arg mcp_id   "$NPM_MCP_PROXY_ID" \
-    --argjson coach "$coach" \
-    --argjson mcp   "$mcp" \
-    '{($coach_id): $coach.forward_host, ($mcp_id): $mcp.forward_host}' \
+    --argjson coach "$coach_w" \
+    --argjson mcp   "$mcp_w" \
+    '{($coach_id): $coach, ($mcp_id): $mcp}' \
     > "$ROLLBACK_FILE"
   echo "npm-flip: saved rollback → $ROLLBACK_FILE"
 
-  body="$(echo "$coach" | writable_only | jq --arg ip "$ip" '.forward_host = $ip')"
+  body="$(flip_to_laptop_ip "$coach_w" "$ip")"
   put_proxy "$token" "$NPM_COACH_PROXY_ID" "$body"
-  echo "npm-flip: proxy $NPM_COACH_PROXY_ID → $ip"
+  echo "npm-flip: proxy $NPM_COACH_PROXY_ID + $(echo "$coach_w" | jq '.locations|length') locations → $ip"
 
-  body="$(echo "$mcp" | writable_only | jq --arg ip "$ip" '.forward_host = $ip')"
+  body="$(flip_to_laptop_ip "$mcp_w" "$ip")"
   put_proxy "$token" "$NPM_MCP_PROXY_ID" "$body"
-  echo "npm-flip: proxy $NPM_MCP_PROXY_ID → $ip"
+  echo "npm-flip: proxy $NPM_MCP_PROXY_ID + $(echo "$mcp_w" | jq '.locations|length') locations → $ip"
 }
 
 cmd_prod() {
   [[ -f "$ROLLBACK_FILE" ]] || die "no rollback at $ROLLBACK_FILE — pass --ip and re-flip manually if needed"
-  local token id orig cur body
+  local token id saved
   token="$(get_token)"
   require NPM_COACH_PROXY_ID NPM_MCP_PROXY_ID
 
+  local cur body
   for id in "$NPM_COACH_PROXY_ID" "$NPM_MCP_PROXY_ID"; do
-    orig="$(jq -r --arg id "$id" '.[$id] // empty' "$ROLLBACK_FILE")"
-    if [[ -z "$orig" ]]; then
+    saved="$(jq -c --arg id "$id" '.[$id] // empty' "$ROLLBACK_FILE")"
+    if [[ -z "$saved" || "$saved" == "null" ]]; then
       echo "npm-flip: no rollback entry for proxy $id; skipping" >&2
       continue
     fi
-    cur="$(read_proxy "$token" "$id")"
-    body="$(echo "$cur" | writable_only | jq --arg h "$orig" '.forward_host = $h')"
-    put_proxy "$token" "$id" "$body"
-    echo "npm-flip: proxy $id → $orig (restored)"
+    # Backward compat: pre-2026-05-25 rollback stored just the original
+    # forward_host as a JSON string per proxy. Detect that and fall back
+    # to per-attribute restore (location overrides NOT touched in that path
+    # — they were never flipped by the old script either).
+    if [[ "$(echo "$saved" | jq -r 'type')" == "string" ]]; then
+      cur="$(read_proxy "$token" "$id")"
+      body="$(echo "$cur" | writable_only | jq --arg h "$(echo "$saved" | jq -r .)" '.forward_host = $h')"
+      put_proxy "$token" "$id" "$body"
+      echo "npm-flip: proxy $id → $(echo "$saved" | jq -r .) (restored, legacy rollback format)"
+    else
+      put_proxy "$token" "$id" "$saved"
+      echo "npm-flip: proxy $id → $(echo "$saved" | jq -r .forward_host) (restored, incl. $(echo "$saved" | jq '.locations|length') locations)"
+    fi
   done
 
   if (( ! DRY_RUN )); then

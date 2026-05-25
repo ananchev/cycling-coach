@@ -21,7 +21,7 @@ func NewRouter(cfg *config.Config, db *sql.DB, auth *wahoo.AuthHandler, syncer *
 	r.Use(loggingMiddleware)
 
 	r.Get("/health", healthHandler)
-	r.Get("/admin", adminHandler(db))
+	r.Get("/admin", adminHandler(db, cfg.AppEnv))
 
 	// Wahoo OAuth2 flow — bypassed by Cloudflare Access (see ARCHITECTURE.md §16).
 	r.Get("/wahoo/authorize", auth.Authorize)

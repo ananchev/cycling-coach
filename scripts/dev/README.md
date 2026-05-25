@@ -41,25 +41,25 @@ accepts, or the OAuth handshake reopens and you waste a session.
 
 ```sh
 # Default: flip NPM, spawn all three windows, schedule 2h watchdog
-./scripts/dev/up.sh
+./scripts/dev/start-dev-stack.sh
 
 # Subset (e.g. only MCP + app, skip wyze sidecar)
-./scripts/dev/up.sh --no-wyze
+./scripts/dev/start-dev-stack.sh --no-wyze
 
 # Different watchdog ceiling
-./scripts/dev/up.sh --max-runtime "30 minutes"
+./scripts/dev/start-dev-stack.sh --max-runtime "30 minutes"
 
 # Run locally without touching NPM (testing process wiring only)
-./scripts/dev/up.sh --no-flip
+./scripts/dev/start-dev-stack.sh --no-flip
 
 # Force a specific laptop IP (overrides LAPTOP_SUBNETS detection)
-./scripts/dev/up.sh --ip 10.8.0.42
+./scripts/dev/start-dev-stack.sh --ip 10.8.0.42
 ```
 
 After the session attaches:
 
 - `Ctrl-A 0/1/2` to switch between `app`, `mcp`, `wyze` windows
-- `Ctrl-A d` to detach → `up.sh` returns → NPM auto-reverts, watchdog cancelled
+- `Ctrl-A d` to detach → `start-dev-stack.sh` returns → NPM auto-reverts, watchdog cancelled
 - `screen -r coach-dev` to re-attach from another terminal
 
 ## Manual flip / inspection
@@ -78,7 +78,7 @@ killed `-9` and the watchdog hasn't fired yet:
 
 | File | Purpose |
 |--|--|
-| `up.sh` | Main launcher: env, IP detect, NPM flip, screen, watchdog, trap |
+| `start-dev-stack.sh` | Main launcher: env, IP detect, NPM flip, screen, watchdog, trap |
 | `npm-flip.sh` | Standalone NPM upstream CLI (laptop / prod / status) |
 | `watchdog.sh` | Runs on NPM host; reverts NPM via `at`-scheduled trigger |
 | `watchdog-deploy.md` | How to install `watchdog.sh` on the NPM host |

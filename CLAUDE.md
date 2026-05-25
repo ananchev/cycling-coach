@@ -134,6 +134,7 @@ The MCP server is a separate process with its own entrypoint (`mcp-server/cmd/se
 - `DATABASE_PATH`
 - `FIT_FILES_PATH`
 - `ATHLETE_PROFILE_PATH`
+- `APP_ENV` — free-form environment label rendered as an amber banner across every admin tab when not `prod` (default). `scripts/dev/start-dev-stack.sh` sets it to `dev hosted from <hostname>` via `.env.dev` so a flipped-NPM local session is visually distinct from a real prod tab at the same URL.
 - `MCP_API_KEY` — when non-empty, every `/api/mcp/v1/*` request must carry `Authorization: Bearer <MCP_API_KEY>`; empty disables the check (local dev). Defence-in-depth behind Cloudflare mTLS.
 - `MCP_PROMPT_WRITES_ENABLED` — when `true`, the two prompt-mutation endpoints under `/api/mcp/v1/prompts/{filename}` are exposed. Default `false` (writes return 403).
 - `MCP_WRITABLE_PROMPTS` — comma-separated allowlist of override filenames the write endpoints accept. Empty/unset means **no writes are accepted** even with `MCP_PROMPT_WRITES_ENABLED=true` (fail closed). The single literal value `all` is a convenience sentinel that opens every registered template.

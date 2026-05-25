@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# scripts/dev/up.sh — main launcher.
+# scripts/dev/start-dev-stack.sh — main launcher.
 #
 # Flips NPM upstreams to the laptop, spawns a `coach-dev` screen session
 # with app/mcp/wyze windows, schedules a remote watchdog as a fallback,
 # and auto-reverts NPM on detach / exit.
 #
-# Usage: ./scripts/dev/up.sh [--no-flip] [--no-mcp] [--no-wyze]
+# Usage: ./scripts/dev/start-dev-stack.sh [--no-flip] [--no-mcp] [--no-wyze]
 #                            [--ip <addr>] [--max-runtime <duration>]
 #
 # Reads .env.dev at the repo root.
@@ -31,13 +31,13 @@ while [[ $# -gt 0 ]]; do
     --ip)          IP_OVERRIDE="${2:?}"; shift ;;
     --max-runtime) MAX_RUNTIME="${2:?}"; shift ;;
     -h|--help)     usage; exit 0 ;;
-    *) echo "up.sh: unknown arg: $1" >&2; usage; exit 2 ;;
+    *) echo "start-dev-stack.sh: unknown arg: $1" >&2; usage; exit 2 ;;
   esac
   shift
 done
 
 if [[ ! -f .env.dev ]]; then
-  echo "up.sh: missing .env.dev — copy .env.dev.example and fill it in" >&2
+  echo "start-dev-stack.sh: missing .env.dev — copy .env.dev.example and fill it in" >&2
   exit 2
 fi
 set -a
@@ -45,7 +45,7 @@ set -a
 source .env.dev
 set +a
 
-log() { echo "[up.sh] $*"; }
+log() { echo "[start-dev-stack.sh] $*"; }
 
 # ─── detect laptop IP ────────────────────────────────────────────────────
 detect_ip() {
@@ -62,7 +62,7 @@ detect_ip() {
       [[ "$a" == "$prefix"* ]] && { echo "$a"; return; }
     done
   done
-  echo "up.sh: no interface IP matches LAPTOP_SUBNETS ($LAPTOP_SUBNETS)" >&2
+  echo "start-dev-stack.sh: no interface IP matches LAPTOP_SUBNETS ($LAPTOP_SUBNETS)" >&2
   echo "       available: $(echo $addrs)" >&2
   exit 2
 }
@@ -121,10 +121,9 @@ cleanup() {
   # `screen -X quit` kills the window's bash shell, but the `go run` it
   # spawned builds + execs the server as a *child* — that grandchild
   # outlives the screen window and keeps :8088 / :8091 bound. Reap them
-  # explicitly so the next `up.sh` invocation doesn't trip over a stale
+  # explicitly so the next `start-dev-stack.sh` invocation doesn't trip over a stale
   # listener.
-  pkill -f 'go run \./cmd/server' 2>/dev/null || true
-  pkill -f 'go-build.*/exe/server' 2>/dev/null || true
+  pkill -f 'coach-dev-server|coach-dev-mcp' 2>/dev/null || true
   pkill -f 'wyze_sidecar/app\.py' 2>/dev/null || true
 
   if (( FLIP )); then
@@ -153,19 +152,31 @@ trap cleanup INT TERM HUP EXIT
 # ─── spawn screen session ────────────────────────────────────────────────
 screen -S coach-dev -X quit 2>/dev/null || true
 
+# Banner string surfaced on the admin UI top bar. We use the laptop's
+# hostname rather than its IP so privacy extensions (Brave Shields,
+# uBlock, etc.) don't strip the element as a WebRTC-leak countermeasure.
+# Overrides any APP_ENV value in .env.dev.
+BANNER_ENV="${APP_ENV:-dev} hosted from $(hostname -s)"
+
 screen -dmS coach-dev -t app bash -c "
   cd '$REPO_ROOT'
   set -a; source .env.dev; set +a
-  echo '[app] starting cycling-coach…'
-  exec go run ./cmd/server
+  export APP_ENV='$BANNER_ENV'
+  echo '[app] building cycling-coach (fresh binary every run)…'
+  go build -o /tmp/coach-dev-server ./cmd/server || { echo 'BUILD FAILED'; exec bash; }
+  echo '[app] starting cycling-coach with APP_ENV=$BANNER_ENV'
+  exec /tmp/coach-dev-server
 "
 
 if (( RUN_MCP )); then
   screen -S coach-dev -X screen -t mcp bash -c "
     cd '$REPO_ROOT/mcp-server'
     set -a; source '$REPO_ROOT/.env.dev'; set +a
-    echo '[mcp] starting MCP server…'
-    exec go run ./cmd/server
+    export APP_ENV='$BANNER_ENV'
+    echo '[mcp] building MCP server (fresh binary every run)…'
+    go build -o /tmp/coach-dev-mcp ./cmd/server || { echo 'BUILD FAILED'; exec bash; }
+    echo '[mcp] starting MCP server'
+    exec /tmp/coach-dev-mcp
   "
 fi
 

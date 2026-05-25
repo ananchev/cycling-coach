@@ -16,7 +16,7 @@ recreate doesn't lose the watchdog binary or its `at` queue.
 |--|--|--|
 | `/usr/local/bin/coach-dev-flip-prod` | `root:root 0755` | The watchdog binary. Source: `scripts/dev/watchdog.sh` from this repo. |
 | `/etc/coach-dev/npm.env` | `root:root 0600` | Credentials + proxy IDs + rollback path. Secrets — restricted read. |
-| `/var/lib/coach-dev/` | `<watchdog-user>:<group> 0700` | Working dir. The rollback JSON written by the laptop's `up.sh` over SSH lives here. |
+| `/var/lib/coach-dev/` | `<watchdog-user>:<group> 0700` | Working dir. The rollback JSON written by the laptop's `start-dev-stack.sh` over SSH lives here. |
 
 The rollback file is *written by the laptop* during NPM flip (via SCP or
 direct over the SSH session), and *read by the watchdog* when its at-job
@@ -45,7 +45,7 @@ ROLLBACK_FILE=/var/lib/coach-dev/rollback.json
 
 ## SSH user requirements
 
-The laptop's `up.sh` SSHes into the NPM host to:
+The laptop's `start-dev-stack.sh` SSHes into the NPM host to:
 
 1. SCP/upload the freshly-saved `rollback.json` to `ROLLBACK_FILE`.
 2. Schedule the at-job: `echo /usr/local/bin/coach-dev-flip-prod | at now + 2 hours`.
@@ -140,15 +140,15 @@ sudo rm /var/lib/coach-dev/rollback.json
 From the laptop:
 
 ```sh
-./scripts/dev/up.sh --max-runtime "2 minutes"
-# Ctrl-A d to detach immediately → up.sh reverts NPM cleanly,
+./scripts/dev/start-dev-stack.sh --max-runtime "2 minutes"
+# Ctrl-A d to detach immediately → start-dev-stack.sh reverts NPM cleanly,
 # at-job is atrm'd.
 ```
 
 Then test the watchdog firing path:
 
 ```sh
-./scripts/dev/up.sh --max-runtime "2 minutes" &
+./scripts/dev/start-dev-stack.sh --max-runtime "2 minutes" &
 UPPID=$!
 sleep 5
 kill -9 $UPPID        # simulate laptop crash — no trap fires

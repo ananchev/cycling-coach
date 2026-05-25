@@ -41,7 +41,23 @@ var adminTmpl = template.Must(template.New("admin").Funcs(template.FuncMap{
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Cycling Coach — Admin</title>
+<title>{{if and .AppEnv (ne .AppEnv "prod")}}[{{.AppEnv}}] {{end}}Cycling Coach — Admin</title>
+{{if and .AppEnv (ne .AppEnv "prod")}}<style>
+body{background:#fde68a !important}
+body::before{
+  content:"{{.AppEnv}}";
+  display:block;
+  background:#f59e0b;
+  color:#fff;
+  padding:10px 16px;
+  margin:0 0 16px 0;
+  text-align:center;
+  font-weight:700;
+  letter-spacing:.1em;
+  text-transform:uppercase;
+  font-size:1rem;
+}
+</style>{{end}}
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   body{font-family:system-ui,sans-serif;background:#f5f5f5;color:#222;padding:24px}
@@ -1559,9 +1575,10 @@ type adminPageData struct {
 	PreviousBlockEnd        string
 	CurrentDate             string
 	CurrentIntervalText     string
+	AppEnv                  string // "prod", "dev", … — drives the top banner
 }
 
-func adminHandler(db *sql.DB) http.HandlerFunc {
+func adminHandler(db *sql.DB, appEnv string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var from, to time.Time
 		var wyzeFrom, wyzeTo time.Time
@@ -1676,6 +1693,7 @@ func adminHandler(db *sql.DB) http.HandlerFunc {
 			PreviousBlockEnd:        previousBlockEnd,
 			CurrentDate:             currentDate,
 			CurrentIntervalText:     currentIntervalText,
+			AppEnv:                  appEnv,
 		}
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

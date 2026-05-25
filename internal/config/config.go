@@ -68,6 +68,13 @@ type Config struct {
 	// MCP_PLAN_WRITES_ENABLED toggle.
 	MCPPlanWritesEnabled bool
 
+	// AppEnv is a free-form label shown in the admin UI banner so a developer
+	// running the app locally against testdata/ (via scripts/dev/start-dev-stack.sh, which
+	// flips production hostnames at NPM) can tell the active tab apart from a
+	// real prod browser tab pointing at the same URL. Defaults to "prod".
+	// Common values: "prod", "dev".
+	AppEnv string
+
 	// Scheduler cron expressions (empty = disabled)
 	CronSync          string // Wahoo sync, e.g. "0 */4 * * *"
 	CronFITProcessing string // FIT file processing, e.g. "*/15 * * * *"
@@ -106,6 +113,8 @@ func Load() (*Config, error) {
 		MCPPromptWritesEnabled: envBool("MCP_PROMPT_WRITES_ENABLED"),
 		MCPWritablePrompts:     splitCSV(os.Getenv("MCP_WRITABLE_PROMPTS")),
 		MCPPlanWritesEnabled:   envBool("MCP_PLAN_WRITES_ENABLED"),
+
+		AppEnv: strings.ToLower(envOrDefault("APP_ENV", "prod")),
 
 		CronSync:          os.Getenv("CRON_SYNC"),
 		CronFITProcessing: os.Getenv("CRON_FIT_PROCESSING"),
