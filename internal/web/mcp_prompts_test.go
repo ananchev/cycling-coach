@@ -23,7 +23,7 @@ func promptsTestRouter(t *testing.T, writeOpts MCPWriteOptions) (http.Handler, *
 	loader := reporting.NewPromptLoader(dir)
 	store := openMCPTestDB(t)
 	r := chi.NewRouter()
-	mountMCPRoutes(r, store.DB(), mcpTestProfilePath, "", loader, writeOpts)
+	mountMCPRoutes(r, store.DB(), mcpTestProfilePath, "", loader, writeOpts, MCPPlanWriteOptions{})
 	return r, loader, dir
 }
 

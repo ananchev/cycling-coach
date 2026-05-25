@@ -553,3 +553,123 @@ and audit-log behaviour as PUT. No request body.
 **Response 403**: writes disabled or filename not in allowlist.
 **Response 404**: no override file present for the filename (already at default), or filename is not a registered template.
 
+---
+
+### 13. GET /api/mcp/v1/plans/current
+
+Returns the **current open plan** — the latest `weekly_plan` row whose
+`week_start` is not matched by any `weekly_report` row — together with the
+grounding bundle the calling model uses to draft an edit. Pure read; always
+available regardless of `MCP_PLAN_WRITES_ENABLED`.
+
+**Response 200**:
+
+```json
+{
+  "current_plan": {
+    "id":         <int>,
+    "week_start": "<YYYY-MM-DD>",
+    "week_end":   "<YYYY-MM-DD>",
+    "summary":    "<string|null>",
+    "narrative":  "<string|null>"
+  },
+  "last_report_narrative":    "<string|null>",
+  "rides_so_far": [
+    { "date": "<YYYY-MM-DD>", "workout_type": "<string>",
+      "duration_min": <num|null>, "avg_power_w": <num|null>,
+      "np_w": <num|null>, "if": <num|null>, "avg_hr": <num|null>,
+      "tss": <num|null>, "hr_drift_pct": <num|null> }
+  ],
+  "athlete_profile_markdown": "<markdown>",
+  "plan_instructions":        "<canonical BuildPrompt body for this plan period>"
+}
+```
+
+**Response 404**: `{ "error": "no open plan" }`
+
+---
+
+### 14. PUT /api/mcp/v1/plans/current  *(write — opt-in)*
+
+Applies a content edit to the current open plan. Disabled by default; the
+app's `MCP_PLAN_WRITES_ENABLED=true` is required to expose this endpoint.
+
+**Request body** (`application/json`):
+
+```json
+{
+  "summary":          "<string>",
+  "narrative":        "<markdown>",
+  "new_week_end":     "<YYYY-MM-DD>",   // optional, extend-only
+  "change_rationale": "<string>",        // REQUIRED, non-empty
+  "user_prompt":      "<string>",        // optional synthetic marker; server defaults one
+  "source_note":      "<string>"         // optional short note recorded with plan_revisions row
+}
+```
+
+**Validation** (server-side, before persistence):
+- `change_rationale` non-empty (trimmed).
+- `summary` non-empty AND ≤ 1000 chars.
+- `narrative` ≥ 300 chars (trimmed).
+- Narrative must contain every ISO date in `[week_start, effective_week_end]`.
+- `new_week_end` (when supplied) is strictly after current `week_end` AND
+  within 14 days of `week_start`.
+
+A failing write returns `400` with every reason concatenated in `error`.
+
+**Response 200**:
+
+```json
+{
+  "plan_id":     <int>,
+  "new_version": <int>,
+  "week_end":    "<YYYY-MM-DD>",
+  "applied_at":  "<RFC3339>",
+  "source":      "mcp_update_content"
+}
+```
+
+Side effects on success:
+- Previous reports-row state snapshotted to `plan_revisions` (lazy `v1` of the
+  app-generated original is written first the first time we touch this plan
+  via MCP, then `v_next`).
+- Live `reports` row updated (`summary_text`, `narrative_text`, `full_html`,
+  `user_prompt`, and `week_end` when `new_week_end` was provided).
+- `system_prompt` is **preserved** — content edits don't refresh the athlete
+  profile snapshot taken at plan-origination time.
+
+**Response 400**: validation failed.
+**Response 403**: writes disabled (`MCP_PLAN_WRITES_ENABLED=false`).
+**Response 404**: no open plan exists.
+
+---
+
+### 15. PATCH /api/mcp/v1/plans/current/end  *(write — opt-in)*
+
+Metadata-only extension of `week_end`. Same gating as PUT. **Extend-only** —
+rejects any value at or before the current `week_end` (shrinking routes
+through the close-block flow). No content re-render.
+
+**Request body**:
+
+```json
+{ "new_week_end": "<YYYY-MM-DD>", "source_note": "<string>" }
+```
+
+**Response 200**:
+
+```json
+{
+  "plan_id":     <int>,
+  "new_version": <int>,
+  "week_end":    "<YYYY-MM-DD>",
+  "applied_at":  "<RFC3339>",
+  "source":      "mcp_extend_end"
+}
+```
+
+**Response 400**: new_week_end is not strictly after current, or beyond
+the 14-day-from-`week_start` window, or not parseable as YYYY-MM-DD.
+**Response 403**: writes disabled.
+**Response 404**: no open plan exists.
+

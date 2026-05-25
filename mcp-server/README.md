@@ -69,6 +69,25 @@ write endpoints on the app are independently gated by
 on the app the tool call returns the app's reason ("writes are disabled" /
 "filename not in writable allowlist") without persisting anything.
 
+### Plan-mutation tools (opt-in for writes; read tool always available)
+
+`get_plan_edit_context` is registered unconditionally — the calling model
+can inspect the current plan's context even when writes are off. When
+`MCP_PLAN_WRITES_ENABLED=true` three additional tools are registered. Same
+defence-in-depth pattern as the prompt-mutation flow: token-bound preview,
+required `change_rationale`, app-side validators run before persistence.
+
+| Tool | What it does |
+|------|--------------|
+| `get_plan_edit_context` | Read-only. Returns the current open plan plus the grounding bundle (athlete profile, canonical plan-generation instructions, last weekly_report narrative, rides done so far this period). Single call replaces a chain of 3-4 read tools. |
+| `preview_plan_update` | Read-only. Returns current vs proposed diff, the grounding bundle, validation errors if any, and a single-use confirm token (`PLT_` prefix, `MCP_PROMPT_PREVIEW_TTL`). Token binds `(plan, "current", sha256(summary + narrative + week_end))`. |
+| `update_current_plan` | Destructive. Validates the token, requires a non-empty `change_rationale`, proxies the write to the app. App snapshots the previous plan state to `plan_revisions` before mutating the live `reports` row. |
+| `extend_current_plan_end` | Destructive. Metadata-only extension of `week_end`. Extend-only — rejects any value at or before the current `week_end`. No confirm token: backup chain in `plan_revisions` is the safety net. |
+
+Token-store note: prompt and plan flows share one in-memory store, with a
+`kind` field that prevents cross-flow replay. A prompt token can't commit a
+plan edit and vice versa — the store's `take()` enforces the match.
+
 ## Prompt templates
 
 Four guided starting points for common conversations:
@@ -107,7 +126,8 @@ one. A ready-to-edit template lives in [`.env.example`](.env.example).
 | `MCP_MAX_ROWS` | `200` | Hard row cap on list tool results |
 | `MCP_BLOCK_CONTEXT_MAX_CHARS` | `60000` | Character cap on `get_training_block_context` markdown |
 | `MCP_PROMPT_WRITES_ENABLED` | `false` | Registers `preview_prompt_change`, `update_prompt`, and `reset_prompt`. When false the tools are not registered at all (claude.ai can't even toggle them on). |
-| `MCP_PROMPT_PREVIEW_TTL` | `5m` | How long a `preview_prompt_change` token stays valid for the matching `update_prompt` call. |
+| `MCP_PROMPT_PREVIEW_TTL` | `5m` | How long a preview confirm token stays valid. Shared between prompt and plan flows (same in-memory store, distinguished by `kind`). |
+| `MCP_PLAN_WRITES_ENABLED` | `false` | Registers `preview_plan_update`, `update_current_plan`, and `extend_current_plan_end`. `get_plan_edit_context` is registered unconditionally. |
 
 ### App connectivity (production)
 

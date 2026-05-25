@@ -60,6 +60,14 @@ type Config struct {
 	// template; otherwise this is a comma-separated list of filenames.
 	MCPWritablePrompts []string
 
+	// MCPPlanWritesEnabled gates the three plan-mutation endpoints under
+	// /api/mcp/v1/plans/current. False (default) makes those endpoints return
+	// 403. There is no allowlist for plan writes — the target is always the
+	// single current open plan — so fail-closed is achieved by the disabled
+	// flag alone. Defence-in-depth with the MCP server's own
+	// MCP_PLAN_WRITES_ENABLED toggle.
+	MCPPlanWritesEnabled bool
+
 	// Scheduler cron expressions (empty = disabled)
 	CronSync          string // Wahoo sync, e.g. "0 */4 * * *"
 	CronFITProcessing string // FIT file processing, e.g. "*/15 * * * *"
@@ -97,6 +105,7 @@ func Load() (*Config, error) {
 		MCPAPIKey:              os.Getenv("MCP_API_KEY"),
 		MCPPromptWritesEnabled: envBool("MCP_PROMPT_WRITES_ENABLED"),
 		MCPWritablePrompts:     splitCSV(os.Getenv("MCP_WRITABLE_PROMPTS")),
+		MCPPlanWritesEnabled:   envBool("MCP_PLAN_WRITES_ENABLED"),
 
 		CronSync:          os.Getenv("CRON_SYNC"),
 		CronFITProcessing: os.Getenv("CRON_FIT_PROCESSING"),

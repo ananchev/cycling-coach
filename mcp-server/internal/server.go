@@ -21,8 +21,17 @@ func NewServer(cfg *Config, client *AppClient) *mcp.Server {
 	})
 
 	registerTools(s, client)
+	// One token store backs every two-step preview/update flow; kinds in the
+	// store discriminate prompts vs plans so cross-flow replay is rejected.
+	tokens := newPromptTokenStore(cfg.PromptPreviewTokenTTL)
 	if cfg.PromptWritesEnabled {
-		registerPromptWriteTools(s, client, newPromptTokenStore(cfg.PromptPreviewTokenTTL))
+		registerPromptWriteTools(s, client, tokens)
+	}
+	// get_plan_edit_context is read-only and available even without writes
+	// — the calling model may want to inspect plan context regardless.
+	registerPlanReadTools(s, client)
+	if cfg.PlanWritesEnabled {
+		registerPlanWriteTools(s, client, tokens)
 	}
 	registerPrompts(s)
 	return s
@@ -63,6 +72,46 @@ func registerPromptWriteTools(s *mcp.Server, client *AppClient, store *promptTok
 // ptrBool is a tiny helper to take the address of a bool literal so the MCP
 // SDK's optional-bool fields can be set inline.
 func ptrBool(b bool) *bool { return &b }
+
+// registerPlanReadTools wires get_plan_edit_context. Pure read — registered
+// unconditionally so the calling model can pull plan context without
+// requiring MCP_PLAN_WRITES_ENABLED.
+func registerPlanReadTools(s *mcp.Server, client *AppClient) {
+	addTool(s, client, &mcp.Tool{
+		Name:        "get_plan_edit_context",
+		Description: "Returns the current open plan together with the grounding bundle the calling model should use when proposing an edit: athlete profile, canonical plan-generation instructions, last weekly_report narrative, and rides done so far in this plan window. Single call replaces a chain of 3-4 read tools. Returns 'no open plan' when there's no weekly_plan without a matching weekly_report.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, toolGetPlanEditContext)
+}
+
+// registerPlanWriteTools wires the two preview→update tools and the
+// metadata-only extend tool. Only called when MCP_PLAN_WRITES_ENABLED=true
+// so claude.ai's connector cannot toggle them on otherwise.
+func registerPlanWriteTools(s *mcp.Server, client *AppClient, store *promptTokenStore) {
+	addTool(s, client, &mcp.Tool{
+		Name:        "preview_plan_update",
+		Description: "Step 1 of the two-step plan-edit flow. Returns the current plan, the proposed new content (summary + narrative + optional new_week_end), a grounding bundle (athlete profile, canonical plan-generation instructions, last weekly_report, rides done so far), validation errors if any, and a single-use confirm token. Read-only — no plan row is modified.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, func(ctx context.Context, c *AppClient, in previewPlanUpdateInput) (*mcp.CallToolResult, any, error) {
+		return toolPreviewPlanUpdate(ctx, c, store, in)
+	})
+
+	addTool(s, client, &mcp.Tool{
+		Name:        "update_current_plan",
+		Description: "Step 2 of the two-step flow. Persists the proposed plan content after validating the confirm_token (bound to filename='current' + sha256(summary+narrative+week_end)) and the required non-empty change_rationale. Snapshots the previous plan state to plan_revisions before writing. The optional new_week_end must be strictly after the current week_end (extend-only) and within 14 days of week_start.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptrBool(true), IdempotentHint: true, ReadOnlyHint: false},
+	}, func(ctx context.Context, c *AppClient, in updatePlanInput) (*mcp.CallToolResult, any, error) {
+		return toolUpdateCurrentPlan(ctx, c, store, in)
+	})
+
+	addTool(s, client, &mcp.Tool{
+		Name:        "extend_current_plan_end",
+		Description: "Metadata-only extension of the current open plan's week_end. Extend-only: rejects any value at or before the current week_end. Snapshots the prior state to plan_revisions; no content re-render. Use for 'I'm not closing the block yet — keep training another N days under the same plan'.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptrBool(true), IdempotentHint: true, ReadOnlyHint: false},
+	}, func(ctx context.Context, c *AppClient, in extendPlanEndInput) (*mcp.CallToolResult, any, error) {
+		return toolExtendCurrentPlanEnd(ctx, c, in)
+	})
+}
 
 // ── Tool input types (§6) ─────────────────────────────────────────────────────
 // All optional fields use pointer types so the SDK schema marks them as not required.

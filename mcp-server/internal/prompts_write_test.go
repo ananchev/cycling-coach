@@ -136,7 +136,7 @@ func TestPreviewPromptChange_ValidationFailureSuppressesToken(t *testing.T) {
 func TestUpdatePrompt_TokenBoundToBodyHash(t *testing.T) {
 	cl, m := newPromptAppMock(t, "current")
 	store := newPromptTokenStore(5 * time.Minute)
-	tk, err := store.mint("report_user.md", validReportBody)
+	tk, err := store.mint(previewTokenKindPrompt, "report_user.md", validReportBody)
 	if err != nil {
 		t.Fatalf("mint: %v", err)
 	}
@@ -167,7 +167,7 @@ func TestUpdatePrompt_TokenBoundToBodyHash(t *testing.T) {
 func TestUpdatePrompt_SuccessfulFlowProxiesToApp(t *testing.T) {
 	cl, m := newPromptAppMock(t, "current")
 	store := newPromptTokenStore(5 * time.Minute)
-	tk, _ := store.mint("report_user.md", validReportBody)
+	tk, _ := store.mint(previewTokenKindPrompt, "report_user.md", validReportBody)
 
 	res, _, err := toolUpdatePrompt(t.Context(), cl, store, updatePromptInput{
 		Filename: "report_user.md", NewBody: validReportBody, ConfirmToken: tk.Token,
@@ -198,7 +198,7 @@ func TestUpdatePrompt_TokenExpiry(t *testing.T) {
 	cl, _ := newPromptAppMock(t, "current")
 	// 1ms TTL → token is essentially DOA by the time we call take.
 	store := newPromptTokenStore(1 * time.Millisecond)
-	tk, _ := store.mint("report_user.md", validReportBody)
+	tk, _ := store.mint(previewTokenKindPrompt, "report_user.md", validReportBody)
 	time.Sleep(5 * time.Millisecond)
 
 	res, _, _ := toolUpdatePrompt(t.Context(), cl, store, updatePromptInput{
@@ -232,7 +232,7 @@ func TestUpdatePrompt_AppErrorSurfacesMessage(t *testing.T) {
 	m.putRespBody = `{"error":"filename not in writable allowlist (MCP_WRITABLE_PROMPTS): report_user.md"}`
 
 	store := newPromptTokenStore(5 * time.Minute)
-	tk, _ := store.mint("report_user.md", validReportBody)
+	tk, _ := store.mint(previewTokenKindPrompt, "report_user.md", validReportBody)
 	res, _, _ := toolUpdatePrompt(t.Context(), cl, store, updatePromptInput{
 		Filename: "report_user.md", NewBody: validReportBody, ConfirmToken: tk.Token,
 	})

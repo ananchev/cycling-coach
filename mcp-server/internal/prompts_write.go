@@ -10,20 +10,35 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// previewToken couples a (filename, sha256(body)) pair so an update_prompt
-// call cannot substitute different content than the operator just reviewed in
-// chat. Tokens have a TTL — see promptTokenStore.
+// previewTokenKind discriminates which flow a token belongs to. Cross-flow
+// replay is rejected by take() so a prompt-write token can't be used to
+// commit a plan edit and vice versa.
+type previewTokenKind string
+
+const (
+	previewTokenKindPrompt previewTokenKind = "prompt"
+	previewTokenKindPlan   previewTokenKind = "plan"
+)
+
+// previewToken couples a (kind, target, sha256(body)) tuple so the update
+// call cannot substitute different content than the operator just reviewed
+// in chat, nor cross-replay between flows.
 type previewToken struct {
-	Token     string    `json:"token"`
-	Filename  string    `json:"filename"`
-	BodyHash  string    `json:"body_hash"`
-	ExpiresAt time.Time `json:"expires_at"`
+	Token     string           `json:"token"`
+	Kind      previewTokenKind `json:"kind"`
+	Target    string           `json:"target"` // filename for prompts, "current" for plans
+	BodyHash  string           `json:"body_hash"`
+	ExpiresAt time.Time        `json:"expires_at"`
 }
 
-// promptTokenStore is the MCP-server-side state backing the two-step
-// preview/update flow. In-memory and per-process — fine for a single MCP
-// server instance and a 5-minute TTL. A restart wipes outstanding tokens; the
-// operator just re-runs preview_prompt_change.
+// promptTokenStore is the MCP-server-side state backing every two-step
+// preview/update flow on this server. In-memory and per-process — fine for a
+// single MCP server instance and a 5-minute TTL. A restart wipes outstanding
+// tokens; the operator just re-runs the preview tool.
+//
+// The store is generic across flows (prompts, plans). Each tool uses a
+// distinct previewTokenKind so a stale prompt token can't be replayed
+// against the plan editor and vice versa.
 type promptTokenStore struct {
 	ttl time.Duration
 	mu  sync.Mutex
@@ -34,12 +49,11 @@ func newPromptTokenStore(ttl time.Duration) *promptTokenStore {
 	return &promptTokenStore{ttl: ttl, by: make(map[string]previewToken)}
 }
 
-// mint returns a fresh token bound to (filename, body). Expired tokens are
-// evicted opportunistically on every mint so the map doesn't grow unbounded
-// in the steady state. An error is only returned when crypto/rand fails —
-// catastrophic on any supported platform, but we propagate it rather than
-// minting a predictable token.
-func (s *promptTokenStore) mint(filename, body string) (previewToken, error) {
+// mint returns a fresh token of the given kind. Token prefix encodes the
+// kind so logs surface "PCT_…" (prompt) vs "PLT_…" (plan) at a glance.
+// Expired tokens are evicted opportunistically on every mint so the map
+// doesn't grow unbounded in the steady state.
+func (s *promptTokenStore) mint(kind previewTokenKind, target, body string) (previewToken, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.evictExpiredLocked()
@@ -49,8 +63,9 @@ func (s *promptTokenStore) mint(filename, body string) (previewToken, error) {
 		return previewToken{}, fmt.Errorf("mint preview token: %w", err)
 	}
 	t := previewToken{
-		Token:     "PCT_" + raw,
-		Filename:  filename,
+		Token:     tokenPrefix(kind) + raw,
+		Kind:      kind,
+		Target:    target,
 		BodyHash:  sha256Hex([]byte(body)),
 		ExpiresAt: time.Now().Add(s.ttl),
 	}
@@ -59,10 +74,10 @@ func (s *promptTokenStore) mint(filename, body string) (previewToken, error) {
 }
 
 // take consumes a token: returns it on a successful match, errors with a
-// human-readable reason otherwise (unknown, expired, filename mismatch, body
-// hash mismatch). The token is removed regardless of outcome to make replay
-// trivially impossible.
-func (s *promptTokenStore) take(token, filename, body string) (previewToken, error) {
+// human-readable reason otherwise (unknown, expired, kind mismatch, target
+// mismatch, body hash mismatch). The token is removed regardless of outcome
+// to make replay trivially impossible.
+func (s *promptTokenStore) take(token string, kind previewTokenKind, target, body string) (previewToken, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tk, ok := s.by[token]
@@ -71,13 +86,16 @@ func (s *promptTokenStore) take(token, filename, body string) (previewToken, err
 	}
 	delete(s.by, token)
 	if time.Now().After(tk.ExpiresAt) {
-		return previewToken{}, fmt.Errorf("token expired (TTL %s); call preview_prompt_change again", s.ttl)
+		return previewToken{}, fmt.Errorf("token expired (TTL %s); call the matching preview tool again", s.ttl)
 	}
-	if tk.Filename != filename {
-		return previewToken{}, fmt.Errorf("token was issued for filename %q, not %q", tk.Filename, filename)
+	if tk.Kind != kind {
+		return previewToken{}, fmt.Errorf("token was issued for %q, not %q (cross-flow replay rejected)", tk.Kind, kind)
+	}
+	if tk.Target != target {
+		return previewToken{}, fmt.Errorf("token was issued for target %q, not %q", tk.Target, target)
 	}
 	if tk.BodyHash != sha256Hex([]byte(body)) {
-		return previewToken{}, fmt.Errorf("body changed since preview — re-run preview_prompt_change to confirm the new diff")
+		return previewToken{}, fmt.Errorf("body changed since preview — re-run the matching preview tool to confirm the new diff")
 	}
 	return tk, nil
 }
@@ -88,6 +106,17 @@ func (s *promptTokenStore) evictExpiredLocked() {
 		if now.After(t.ExpiresAt) {
 			delete(s.by, k)
 		}
+	}
+}
+
+// tokenPrefix maps each kind to a visible identifier in the minted token.
+// Kept tiny — three letters + underscore — so logs stay readable.
+func tokenPrefix(kind previewTokenKind) string {
+	switch kind {
+	case previewTokenKindPlan:
+		return "PLT_"
+	default:
+		return "PCT_"
 	}
 }
 
@@ -173,7 +202,7 @@ func toolPreviewPromptChange(ctx context.Context, client *AppClient, store *prom
 		ValidationErrors: validationErrors,
 	}
 	if res.ValidationOK {
-		t, err := store.mint(in.Filename, in.NewBody)
+		t, err := store.mint(previewTokenKindPrompt, in.Filename, in.NewBody)
 		if err != nil {
 			return AppUnavailableError(err)
 		}
@@ -196,7 +225,7 @@ func toolUpdatePrompt(ctx context.Context, client *AppClient, store *promptToken
 	if in.Filename == "" || in.NewBody == "" || in.ConfirmToken == "" {
 		return ToolError("update_prompt requires filename, new_body, and confirm_token (call preview_prompt_change first)")
 	}
-	if _, err := store.take(in.ConfirmToken, in.Filename, in.NewBody); err != nil {
+	if _, err := store.take(in.ConfirmToken, previewTokenKindPrompt, in.Filename, in.NewBody); err != nil {
 		return ToolError(err.Error())
 	}
 

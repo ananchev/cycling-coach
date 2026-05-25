@@ -137,6 +137,7 @@ The MCP server is a separate process with its own entrypoint (`mcp-server/cmd/se
 - `MCP_API_KEY` — when non-empty, every `/api/mcp/v1/*` request must carry `Authorization: Bearer <MCP_API_KEY>`; empty disables the check (local dev). Defence-in-depth behind Cloudflare mTLS.
 - `MCP_PROMPT_WRITES_ENABLED` — when `true`, the two prompt-mutation endpoints under `/api/mcp/v1/prompts/{filename}` are exposed. Default `false` (writes return 403).
 - `MCP_WRITABLE_PROMPTS` — comma-separated allowlist of override filenames the write endpoints accept. Empty/unset means **no writes are accepted** even with `MCP_PROMPT_WRITES_ENABLED=true` (fail closed). The single literal value `all` is a convenience sentinel that opens every registered template.
+- `MCP_PLAN_WRITES_ENABLED` — when `true`, the two plan-mutation endpoints under `/api/mcp/v1/plans/current` (`PUT`, `PATCH /end`) are exposed. Default `false` (writes return 403). `GET /api/mcp/v1/plans/current` is always available regardless — pure read.
 - `WYZE_SIDECAR_URL`
 - `WYZE_EMAIL`
 - `WYZE_PASSWORD`
@@ -240,6 +241,25 @@ Defence-in-depth gates that fire on every write:
 5. Every write/reset auto-creates a timestamped backup sibling and appends a JSON line to `<PROMPTS_PATH>/prompts.history.jsonl` (timestamp, filename, sha256 old + new, backup path, action).
 6. `update_prompt` and `reset_prompt` declare `destructiveHint: true` so claude.ai surfaces them in chat as write operations the user can reject before they execute.
 
+## Current Plan-Edit Via MCP
+
+The MCP server can also edit the **current open plan** (latest `weekly_plan` whose period has no matching `weekly_report` yet) from interactive chat — separate flow from `Orchestrator.GenerateCloseBlock`, which still owns plan *origination*. Four tools:
+
+- `get_plan_edit_context` (read-only, always available) — bundles current plan + last report narrative + rides done so far + athlete profile markdown + canonical plan-generation instructions in one call. Calling model writes its draft against the same context a fresh app-generation would have.
+- `preview_plan_update` (read-only) — returns current vs proposed diff + grounding bundle + a single-use confirm token (`PLT_` prefix, same TTL as prompt tokens). Token is bound to `(kind=plan, target="current", sha256(summary+narrative+week_end))`.
+- `update_current_plan` (destructive) — requires the confirm token AND a non-empty `change_rationale` field. Snapshots the previous plan state to `plan_revisions` (lazy v1+v2 on first MCP edit) before mutating the live `reports` row and re-rendering HTML. `system_prompt` (the athlete profile at original-generation time) is preserved — content edits don't refresh it; for a fresh profile go through close-block.
+- `extend_current_plan_end` (destructive) — metadata-only. Extend-only; rejects any `new_week_end` at or before the current one. No confirm token (single-date change, fully reversible via `plan_revisions`).
+
+Defence-in-depth gates parallel the prompt-write design:
+
+1. MCP server registers `preview_plan_update`, `update_current_plan`, `extend_current_plan_end` only when its own `MCP_PLAN_WRITES_ENABLED=true`. `get_plan_edit_context` registers unconditionally.
+2. App rejects `PUT`/`PATCH /api/mcp/v1/plans/current*` with 403 unless its own `MCP_PLAN_WRITES_ENABLED=true`.
+3. Confirm token binds `(plan, "current", sha256(canonical body))` so a stale model can't substitute different content between preview and write.
+4. Always-on server-side validators (length floors, per-day ISO date anchors in the narrative, extend-only week_end within 14 days of week_start) run before persistence.
+5. Cross-flow replay rejected: a prompt-write token can't be used as a plan-write token (and vice versa) because the store's `take()` enforces `kind` match.
+
+Schema: append-only `plan_revisions(plan_id, version, summary_text, narrative_text, full_html, system_prompt, user_prompt, week_end, source, source_note, created_at)`. `source` is one of `app_generate` | `mcp_update_content` | `mcp_extend_end`. The schema supports a future `rollback_current_plan(version)` tool — not in scope today.
+
 ## Current Telegram Behavior
 
 Implemented inbound commands:
@@ -314,6 +334,12 @@ Prompt-mutation MCP API (registered by the same `mountMCPRoutes`, Bearer-gated b
 
 - `PUT /api/mcp/v1/prompts/{filename}` — body `{"body": "..."}`. Runs the loader's validator (length floor, required vars present, no unknown vars, required markers for the long templates). Backs the previous override up to `<file>.YYYY-MM-DDTHH-MM.md` before writing. Appends one JSON line to `prompts.history.jsonl` in the same directory.
 - `DELETE /api/mcp/v1/prompts/{filename}` — removes the live override, restoring the baked-in default. Same backup + audit-log pattern. Returns 404 when no override exists.
+
+Plan-mutation MCP API (Bearer-gated by `MCP_API_KEY`; `GET` always available, `PUT`/`PATCH` gated by `MCP_PLAN_WRITES_ENABLED`):
+
+- `GET /api/mcp/v1/plans/current` — returns the current open plan (latest `weekly_plan` with no matching `weekly_report`) plus the grounding bundle the calling model conforms its edits to: athlete profile markdown, canonical plan-generation instructions, last weekly_report narrative, rides done so far in this window. 404 when no open plan exists.
+- `PUT /api/mcp/v1/plans/current` — body `{"summary", "narrative", "new_week_end"?, "change_rationale", "user_prompt"?, "source_note"?}`. Snapshots the prior plan state to `plan_revisions` (lazy v1+v2 on the first MCP edit), re-renders `full_html`, updates the reports row. Always runs the always-on validators (summary ≤ 1000 chars, narrative ≥ 300 chars, narrative must contain every ISO date in `[week_start, week_end]`, optional `new_week_end` is extend-only and within 14 days of `week_start`).
+- `PATCH /api/mcp/v1/plans/current/end` — body `{"new_week_end", "source_note"?}`. Metadata-only extension; extend-only (rejects shrinking — that's the close-block flow). Snapshots before update.
 
 Not implemented despite older docs:
 

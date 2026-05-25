@@ -263,6 +263,7 @@ Main tables:
 - `wyze_scale_conflicts`
 - `athlete_config`
 - `reports`
+- `plan_revisions`
 - `progress_analyses`
 - `report_deliveries`
 - `workout_types`
@@ -271,6 +272,7 @@ Notable schema details:
 
 - `reports` is unique on `(type, week_start)`
 - `reports` stores the exact saved `system_prompt` and `user_prompt` used for generation
+- `plan_revisions` is append-only — every MCP edit to a `weekly_plan` row writes a snapshot here (lazy `v1` of the app-generated original is captured the first time we touch a plan via MCP, then the edit lands as `v2`, and so on). `source` discriminates `app_generate` | `mcp_update_content` | `mcp_extend_end`
 - `progress_analyses` is a single-row table keyed to `id = 1`
 - `report_deliveries` is unique on `(report_id, channel)`
 - `workouts.processed` drives the default FIT-processing queue
@@ -349,6 +351,9 @@ For the full route table with curl examples see [`docs/api.md`](docs/api.md).
 - `GET /api/report/{id}/prompts`
 - `POST /api/profile/evolve`
 - `GET /api/prompts`
+- `GET /api/mcp/v1/plans/current`
+- `PUT /api/mcp/v1/plans/current`        (opt-in, gated by `MCP_PLAN_WRITES_ENABLED`)
+- `PATCH /api/mcp/v1/plans/current/end`  (opt-in, same gate)
 - `GET /api/progress`
 - `POST /api/progress/interpret`
 - `GET /api/body-metrics`

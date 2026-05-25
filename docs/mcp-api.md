@@ -368,6 +368,96 @@ plus a `reset_prompt` tool. See `mcp-server/README.md` → **Prompt-mutation too
 
 ---
 
+## Plan-edit API *(GET always; PUT/PATCH opt-in)*
+
+The current open plan (latest `weekly_plan` whose `week_start` has no matching
+`weekly_report`) can be inspected by any caller with the Bearer token; the
+two mutation endpoints are off by default and gated by `MCP_PLAN_WRITES_ENABLED`.
+
+### GET /api/mcp/v1/plans/current
+
+Returns the current open plan together with the grounding bundle the MCP
+server forwards to the calling model. `404` when no open plan exists.
+
+```json
+{
+  "current_plan": {
+    "id":         42,
+    "week_start": "2026-05-04",
+    "week_end":   "2026-05-10",
+    "summary":    "<string|null>",
+    "narrative":  "<string|null>"
+  },
+  "last_report_narrative":     "<string|null>",
+  "rides_so_far": [
+    { "date": "2026-05-04", "workout_type": "Cycling",
+      "duration_min": 90, "avg_power_w": 168, "np_w": 184,
+      "if": 0.73, "avg_hr": 142, "tss": 92, "hr_drift_pct": 4.1 }
+  ],
+  "athlete_profile_markdown": "<markdown>",
+  "plan_instructions":        "<canonical BuildPrompt body for this period>"
+}
+```
+
+### PUT /api/mcp/v1/plans/current
+
+Applies a content edit to the current open plan. Body:
+
+```json
+{
+  "summary":          "<string>",
+  "narrative":        "<markdown>",
+  "new_week_end":     "YYYY-MM-DD",     // optional, extend-only
+  "change_rationale": "<string, REQUIRED>",
+  "user_prompt":      "<string>",        // optional synthetic marker; server defaults one when omitted
+  "source_note":      "<string>"         // optional short note recorded with plan_revisions row
+}
+```
+
+Validators (every failed rule appears in the `error` field on a single 400):
+
+- `summary` non-empty, ≤ 1000 chars
+- `narrative` ≥ 300 chars (trimmed)
+- Narrative must contain every ISO date in `[week_start, week_end]`
+- `new_week_end` (when set) is strictly after the current `week_end` and within
+  14 days of `week_start`
+- `change_rationale` must be non-empty
+
+On success: previous plan state snapshotted to `plan_revisions` (lazy v1+v2
+on the first MCP edit), live row updated, HTML re-rendered. Response:
+
+```json
+{
+  "plan_id":     42,
+  "new_version": 2,
+  "week_end":    "2026-05-10",
+  "applied_at":  "2026-05-25T10:12:03Z",
+  "source":      "mcp_update_content"
+}
+```
+
+403 when `MCP_PLAN_WRITES_ENABLED=false`. 404 when no open plan.
+
+### PATCH /api/mcp/v1/plans/current/end
+
+Metadata-only extension of `week_end`. Body:
+
+```json
+{ "new_week_end": "YYYY-MM-DD", "source_note": "<string>" }
+```
+
+Extend-only. Shrinking belongs to the close-block flow.
+
+Response shape is the same as `PUT` with `"source": "mcp_extend_end"`.
+
+The MCP server wraps these endpoints in four tools — `get_plan_edit_context`,
+`preview_plan_update`, `update_current_plan`, `extend_current_plan_end` —
+with the preview/update flow guarded by a confirm token bound to
+`(plan, "current", sha256(summary+narrative+week_end))`. See
+`mcp-server/README.md` → **Plan-mutation tools**.
+
+---
+
 ## Excluded fields
 
 The DTO layer must never select or return these fields regardless of the query:

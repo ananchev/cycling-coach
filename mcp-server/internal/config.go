@@ -33,8 +33,17 @@ type Config struct {
 	// PromptPreviewTokenTTL is how long a token returned by
 	// preview_prompt_change remains valid for a subsequent update_prompt call.
 	// Five minutes by default — short enough that a stale plan can't surprise
-	// the operator, long enough for an interactive review/edit loop.
+	// the operator, long enough for an interactive review/edit loop. Also
+	// governs preview_plan_update tokens; the two flows share one token store
+	// with a `kind` field, so the TTL is shared too.
 	PromptPreviewTokenTTL time.Duration
+	// PlanWritesEnabled gates registration of the three plan-mutation tools
+	// (preview_plan_update, update_current_plan, extend_current_plan_end).
+	// When false the tools are not registered at all, so claude.ai's
+	// connector cannot toggle them on. Defence-in-depth with the app-side
+	// MCP_PLAN_WRITES_ENABLED toggle. get_plan_edit_context stays available
+	// regardless — pure read.
+	PlanWritesEnabled bool
 }
 
 // LoadConfig reads configuration from environment variables and returns a validated Config.
@@ -57,6 +66,7 @@ func LoadConfig() (*Config, error) {
 		BlockContextMaxChars: getEnvInt("MCP_BLOCK_CONTEXT_MAX_CHARS", 60_000),
 		PromptWritesEnabled:   getEnvBool("MCP_PROMPT_WRITES_ENABLED"),
 		PromptPreviewTokenTTL: getEnvDuration("MCP_PROMPT_PREVIEW_TTL", 5*time.Minute),
+		PlanWritesEnabled:     getEnvBool("MCP_PLAN_WRITES_ENABLED"),
 	}
 	if c.AppBaseURL == "" {
 		return nil, fmt.Errorf("MCP_APP_BASE_URL is required")

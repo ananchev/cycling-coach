@@ -502,6 +502,65 @@ App-side endpoint contract: `mcp-server/contract/api.md` §11–12.
 
 ---
 
+## 7b. Plan-Mutation Tools (opt-in)
+
+Lets the calling model edit the current open plan from chat without going
+through `Orchestrator.GenerateCloseBlock`. Four tools — one read tool that
+is always registered, and three write tools gated by
+`MCP_PLAN_WRITES_ENABLED`.
+
+**`get_plan_edit_context`** — read-only.
+Input: none.
+Returns: current open plan + the grounding bundle the calling model
+conforms its edits to: athlete profile markdown, canonical plan-generation
+instructions (the same body `BuildPrompt` produces for this period), last
+weekly_report narrative, rides done so far during the plan's window.
+Single call replaces a chain of 3-4 read tools. App endpoint:
+`GET /api/mcp/v1/plans/current`. Annotations:
+`readOnlyHint:true`, `idempotentHint:true`.
+
+**`preview_plan_update`** — read-only.
+Input: `new_summary`, `new_narrative`, optional `new_week_end` (YYYY-MM-DD).
+Returns: current plan, proposed plan, full grounding bundle, validation
+errors (if any), and a single-use confirm token. Token = `PLT_<hex>`, TTL
+= `MCP_PROMPT_PREVIEW_TTL` (5m default), bound to
+`(kind=plan, target="current", sha256(summary + "\n" + narrative + "\n" + week_end?))`.
+Validation mirrors the app's: length floor on narrative, length cap on
+summary, every ISO date in `[week_start, effective_week_end]` must appear in
+the narrative, optional `new_week_end` must be strictly after current AND
+within 14 days of `week_start`. App endpoint: `GET /api/mcp/v1/plans/current`.
+Annotations: `readOnlyHint:true`, `idempotentHint:true`.
+
+**`update_current_plan`** — destructive.
+Input: `new_summary`, `new_narrative`, optional `new_week_end`,
+**required non-empty `change_rationale`**, `confirm_token`, optional
+`source_note`.
+Validates the token (kind=plan, target match, body hash match, not expired,
+not consumed), then proxies `PUT /api/mcp/v1/plans/current` with a payload
+that includes `change_rationale`, `source_note`, and the synthetic
+`user_prompt` marker (`[mcp:update_current_plan at=… rationale=… grounding_sha256=…]`).
+The app re-runs validation server-side and refuses anything that doesn't
+pass. App endpoint: `PUT /api/mcp/v1/plans/current`. Annotations:
+`destructiveHint:true`, `idempotentHint:true`, `readOnlyHint:false`.
+
+**`extend_current_plan_end`** — destructive.
+Input: `new_week_end` (YYYY-MM-DD), optional `source_note`.
+Proxies `PATCH /api/mcp/v1/plans/current/end`. No confirm token — single-
+field change, backup chain in `plan_revisions` is the safety net.
+Extend-only: rejects any value at or before the current `week_end`.
+App endpoint: `PATCH /api/mcp/v1/plans/current/end`. Annotations:
+`destructiveHint:true`, `idempotentHint:true`, `readOnlyHint:false`.
+
+The token store is shared with the prompt-mutation flow but carries a
+`kind` field; `take()` enforces the match so a prompt token can't be
+replayed as a plan token (and vice versa).
+
+App-side endpoint contract: `mcp-server/contract/api.md` §13–15.
+Schema: `internal/storage/plan_revisions.go` (append-only
+`plan_revisions(plan_id, version, …, source)` with `source ∈ {app_generate, mcp_update_content, mcp_extend_end}`).
+
+---
+
 ## 8. Excluded Data
 
 The following must **never** appear in any tool output, prompt content, or app

@@ -255,7 +255,11 @@ type MCPWriteOptions struct {
 // passing a non-nil loader is sufficient to register the read tools too. When
 // writeOpts.Enabled is false the read-only API is unaffected; the write
 // handlers exist but are gated by the same middleware that returns 403.
-func mountMCPRoutes(r chi.Router, db *sql.DB, profilePath, apiKey string, loader *reporting.PromptLoader, writeOpts MCPWriteOptions) {
+//
+// planWriteOpts gates the three plan-mutation endpoints under /plans/current
+// (GET stays read-only and is mounted regardless; PUT/PATCH return 403 from
+// inside the handler when Enabled is false).
+func mountMCPRoutes(r chi.Router, db *sql.DB, profilePath, apiKey string, loader *reporting.PromptLoader, writeOpts MCPWriteOptions, planWriteOpts MCPPlanWriteOptions) {
 	h := &mcpHandlers{db: db, profilePath: profilePath, prompts: loader, writeOpts: writeOpts}
 	r.Route("/api/mcp/v1", func(r chi.Router) {
 		r.Use(mcpBearerAuth(apiKey))
@@ -275,6 +279,8 @@ func mountMCPRoutes(r chi.Router, db *sql.DB, profilePath, apiKey string, loader
 		// uncoupled.
 		r.Put("/prompts/{filename}", h.putPromptOverride)
 		r.Delete("/prompts/{filename}", h.deletePromptOverride)
+		// Plan mutation — see internal/web/mcp_plans.go.
+		mountMCPPlanRoutes(r, db, profilePath, planWriteOpts)
 	})
 }
 

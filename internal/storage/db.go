@@ -21,6 +21,15 @@ func Open(path string) (*DB, error) {
 		return nil, fmt.Errorf("storage.Open: %w", err)
 	}
 
+	// SQLite ":memory:" databases are per-connection — each pooled connection
+	// would get its own private DB and miss the migrations applied on the
+	// first connection. Pinning the pool to 1 connection makes :memory: usable
+	// in tests without changing production semantics (a file path opens a
+	// shared DB regardless of the pool size).
+	if path == ":memory:" {
+		db.SetMaxOpenConns(1)
+	}
+
 	if err := db.Ping(); err != nil {
 		return nil, fmt.Errorf("storage.Open: ping: %w", err)
 	}
@@ -324,4 +333,26 @@ var migrations = []string{
 
 	// Migration: add variability index (NP/avg power) to ride_metrics.
 	`ALTER TABLE ride_metrics ADD COLUMN variability_index REAL`,
+
+	// plan_revisions: append-only history of edits to a weekly_plan row.
+	// Snapshotting is lazy — see internal/reporting/plan_editor.go. The
+	// initial app-generated plan is captured as version=1 on the first MCP
+	// edit (followed by the edit itself as version=2). Operators who never
+	// MCP-edit a plan leave this table empty.
+	`CREATE TABLE IF NOT EXISTS plan_revisions (
+		id             INTEGER PRIMARY KEY AUTOINCREMENT,
+		plan_id        INTEGER NOT NULL REFERENCES reports(id),
+		version        INTEGER NOT NULL,
+		summary_text   TEXT,
+		narrative_text TEXT,
+		full_html      TEXT,
+		system_prompt  TEXT NOT NULL DEFAULT '',
+		user_prompt    TEXT NOT NULL DEFAULT '',
+		week_end       DATE NOT NULL,
+		source         TEXT NOT NULL CHECK(source IN ('app_generate','mcp_update_content','mcp_extend_end')),
+		source_note    TEXT,
+		created_at     DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		UNIQUE(plan_id, version)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_plan_revisions_plan_id ON plan_revisions(plan_id)`,
 }
