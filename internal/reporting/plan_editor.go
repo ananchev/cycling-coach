@@ -81,7 +81,7 @@ func (e *PlanEditor) UpdateContent(in PlanContentUpdate) (*PlanUpdateResult, err
 		return nil, fmt.Errorf("reporting.PlanEditor.UpdateContent: get open plan: %w", err)
 	}
 
-	if vErr := validatePlanContent(plan.WeekStart, derefOr(in.NewWeekEnd, plan.WeekEnd), in); vErr != nil {
+	if vErr := validatePlanContent(plan.WeekStart, plan.WeekEnd, in); vErr != nil {
 		return nil, vErr
 	}
 
@@ -197,10 +197,11 @@ const (
 )
 
 // validatePlanContent checks the four always-on rules for a content edit.
-// Date-anchor check uses the effective week_end (new if provided, else
-// current) so an extend + content rewrite still demands a per-day mention
-// for every day in the new window.
-func validatePlanContent(weekStart, effectiveWeekEnd time.Time, in PlanContentUpdate) error {
+// currentWeekEnd is the persisted plan's week_end (needed so the extend check
+// compares new vs current, not new vs new). Date-anchor coverage uses the
+// effective end — new if provided, else current — so an extend + rewrite
+// still demands a per-day mention across the larger window.
+func validatePlanContent(weekStart, currentWeekEnd time.Time, in PlanContentUpdate) error {
 	var reasons []string
 
 	if strings.TrimSpace(in.ChangeRationale) == "" {
@@ -216,7 +217,7 @@ func validatePlanContent(weekStart, effectiveWeekEnd time.Time, in PlanContentUp
 	}
 
 	if in.NewWeekEnd != nil {
-		if vErr := validateExtendEnd(weekStart, /* prevEnd unknown here — checked by caller's plan row */ effectiveWeekEnd, *in.NewWeekEnd); vErr != nil {
+		if vErr := validateExtendEnd(weekStart, currentWeekEnd, *in.NewWeekEnd); vErr != nil {
 			// Surface inner reasons inline.
 			if pve, ok := vErr.(*PlanValidationError); ok {
 				reasons = append(reasons, pve.Reasons...)
@@ -226,10 +227,11 @@ func validatePlanContent(weekStart, effectiveWeekEnd time.Time, in PlanContentUp
 		}
 	}
 
-	// Per-day date-anchor check: every ISO date in [weekStart, effectiveWeekEnd]
+	// Per-day date-anchor check: every ISO date in [weekStart, effectiveEnd]
 	// must appear as a substring of the narrative. Anchors the per-day
 	// structure of a plan and catches rewrites that drop days.
-	missingDates := missingDateAnchors(in.NewNarrative, weekStart, effectiveWeekEnd)
+	effectiveEnd := derefOr(in.NewWeekEnd, currentWeekEnd)
+	missingDates := missingDateAnchors(in.NewNarrative, weekStart, effectiveEnd)
 	if len(missingDates) > 0 {
 		reasons = append(reasons, "narrative is missing date anchors for: "+strings.Join(missingDates, ", "))
 	}

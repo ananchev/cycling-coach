@@ -212,6 +212,35 @@ func TestUpdateContent_DateAnchorMissingRejected(t *testing.T) {
 	}
 }
 
+// Regression: UpdateContent must compare a proposed new_week_end against the
+// *current* persisted week_end, not against itself. The earlier bug passed
+// the effective (post-edit) end as the "current" end, so any extend baked
+// into a content edit failed with "new_week_end X must be strictly after
+// current week_end X" — same date on both sides.
+func TestUpdateContent_ExtendBakedIntoContentUpdate(t *testing.T) {
+	db := openEditorTestDB(t)
+	ed := NewPlanEditor(db)
+	start := time.Date(2026, 5, 4, 0, 0, 0, 0, time.UTC)
+	seedOpenPlan(t, db, start, "x") // current week_end = start+6d
+
+	newEnd := start.AddDate(0, 0, 9) // extend by 3 days
+	in := validContentUpdate(start)
+	in.NewWeekEnd = &newEnd
+	// Add date anchors for the extended days so the date-anchor validator
+	// is happy with the new effective window.
+	for d := start.AddDate(0, 0, 7); !d.After(newEnd); d = d.AddDate(0, 0, 1) {
+		in.NewNarrative += "## " + d.Format("2006-01-02") + " — Extended day\n\nFiller content for the extended window.\n\n"
+	}
+
+	res, err := ed.UpdateContent(in)
+	if err != nil {
+		t.Fatalf("UpdateContent: %v", err)
+	}
+	if !res.WeekEnd.Equal(newEnd) {
+		t.Errorf("WeekEnd = %v, want %v", res.WeekEnd, newEnd)
+	}
+}
+
 func TestExtendEnd_AppliesAndSnapshots(t *testing.T) {
 	db := openEditorTestDB(t)
 	ed := NewPlanEditor(db)
