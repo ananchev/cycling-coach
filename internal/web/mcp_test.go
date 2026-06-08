@@ -9,8 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -270,6 +272,46 @@ func TestMCPEndpoints_BadParams_Return400(t *testing.T) {
 				t.Errorf("status = %d, want 400", rr.Code)
 			}
 		})
+	}
+}
+
+// TestGetWorkout_IncludesWorkStructure verifies a structured (interval/rest)
+// ride exposes the work_structure field verbatim, while the field is omitted for
+// rides without structure (asserted implicitly by omitempty elsewhere).
+func TestGetWorkout_IncludesWorkStructure(t *testing.T) {
+	store := openMCPTestDB(t)
+	db := store.DB()
+	h := &mcpHandlers{db: db, profilePath: mcpTestProfilePath}
+
+	id, _, err := storage.UpsertWorkout(db, &storage.Workout{
+		WahooID:   "ws-test-1",
+		StartedAt: time.Date(2026, 6, 2, 16, 14, 0, 0, time.UTC),
+		Source:    "api",
+	})
+	if err != nil {
+		t.Fatalf("UpsertWorkout: %v", err)
+	}
+
+	f := func(v float64) *float64 { return &v }
+	ws := `{"segments":[{"kind":"work","start_min":5,"dur_min":20,"avg_power":195,"avg_hr":138}],` +
+		`"pauses":[{"start_min":25,"dur_min":5}],"rep_to_rep_drift":7.2}`
+	if err := storage.UpsertRideMetrics(db, &storage.RideMetrics{
+		WorkoutID: id, DurationMin: f(55), AvgPower: f(181), HRDriftPct: f(5.0),
+		WorkSegments: &ws,
+	}); err != nil {
+		t.Fatalf("UpsertRideMetrics: %v", err)
+	}
+
+	rr := mcpGETWithID(h.getWorkout, "/api/mcp/v1/workouts/x", "id", strconv.FormatInt(id, 10))
+	assertMCPOK(t, rr)
+	var resp mcpWorkoutDetailResponse
+	mustDecode(t, rr, &resp)
+
+	if len(resp.WorkStructure) == 0 {
+		t.Fatal("work_structure missing for a structured ride")
+	}
+	if !strings.Contains(string(resp.WorkStructure), "rep_to_rep_drift") {
+		t.Errorf("work_structure = %s, want rep_to_rep_drift present", resp.WorkStructure)
 	}
 }
 

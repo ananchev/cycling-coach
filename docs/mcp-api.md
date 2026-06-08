@@ -127,6 +127,14 @@ endpoint.
 Includes power/HR zone percentages, cadence bands, formatted zone-detail markdown,
 and linked notes. All zone fields are `null` when `processed = false`.
 
+For interval/rest sessions the response also carries `work_structure` (forwarded
+verbatim from `ride_metrics.work_segments`): warm-up/work/cool-down `segments`
+(work blocks carry `avg_power`, `avg_hr`, within-block `drift_pct`), timer-stop
+`pauses` (minutes from start), and `rep_to_rep_drift` (avg-HR drift first→last
+work block, present with ≥2 blocks). The key is **omitted** for plain steady
+rides. Top-level `hr_drift_pct` is the trimmed effort-window figure (warm-up/
+cool-down excluded, not computed across breaks).
+
 **Response 404:** `{ "error": "not found" }`
 
 ---

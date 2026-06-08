@@ -100,8 +100,13 @@ type mcpWorkoutDetailResponse struct {
 	HRZones          mcpZonePcts     `json:"hr_zones"`
 	CadenceBands     mcpCadenceBands `json:"cadence_bands"`
 	ZoneDetailMD     *string         `json:"zone_detail_markdown"`
-	RideNotes        *string         `json:"ride_notes"`
-	GeneralNotes     *string         `json:"general_notes"`
+	// WorkStructure is the interval/rest breakdown (warm-up/work/cool-down
+	// segments + pause windows + rep-to-rep drift) for sessions that have it;
+	// omitted for plain steady rides. Forwarded verbatim from
+	// ride_metrics.work_segments — see internal/analysis WorkStructure.
+	WorkStructure json.RawMessage `json:"work_structure,omitempty"`
+	RideNotes     *string         `json:"ride_notes"`
+	GeneralNotes  *string         `json:"general_notes"`
 }
 
 type mcpPeriod struct {
@@ -409,6 +414,11 @@ func (h *mcpHandlers) getWorkout(w http.ResponseWriter, r *http.Request) {
 		zoneDetailPtr = &md
 	}
 
+	var workStructure json.RawMessage
+	if wm.WorkSegments != nil && *wm.WorkSegments != "" {
+		workStructure = json.RawMessage(*wm.WorkSegments)
+	}
+
 	mcpWriteJSON(w, mcpWorkoutDetailResponse{
 		ID:               wm.ID,
 		WahooID:          wm.WahooID,
@@ -446,9 +456,10 @@ func (h *mcpHandlers) getWorkout(w http.ResponseWriter, r *http.Request) {
 			Z85to100Pct: wm.Cad85To100Pct,
 			GE100Pct:    wm.CadGE100Pct,
 		},
-		ZoneDetailMD: zoneDetailPtr,
-		RideNotes:    wm.RideNotes,
-		GeneralNotes: wm.GeneralNotes,
+		ZoneDetailMD:  zoneDetailPtr,
+		WorkStructure: workStructure,
+		RideNotes:     wm.RideNotes,
+		GeneralNotes:  wm.GeneralNotes,
 	})
 }
 

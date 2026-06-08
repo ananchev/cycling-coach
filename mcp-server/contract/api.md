@@ -182,6 +182,14 @@ cadence bands, formatted zone-detail markdown, and linked notes.
     "ge100_pct": <float|null>
   },
   "zone_detail_markdown": <string|null>,
+  "work_structure": {
+    "segments": [
+      { "kind": "warmup|work|cooldown", "start_min": <float>, "dur_min": <float>,
+        "avg_power": <float?>, "avg_hr": <float?>, "drift_pct": <float?> }
+    ],
+    "pauses": [ { "start_min": <float>, "dur_min": <float> } ],
+    "rep_to_rep_drift": <float?>
+  },
   "ride_notes": <string|null>,
   "general_notes": <string|null>
 }
@@ -190,6 +198,7 @@ cadence bands, formatted zone-detail markdown, and linked notes.
 Notes:
 - `power_zones`, `hr_zones`, `cadence_bands`: all inner fields null when `processed = false`.
 - `zone_detail_markdown`: output of `reporting.FormatWorkoutZoneDetail` — null when no zone data.
+- `work_structure`: interval/rest breakdown forwarded verbatim from `ride_metrics.work_segments`. **Omitted entirely** (key absent) for plain steady rides with no structure. `segments` lists warm-up/work/cool-down blocks (work blocks carry `avg_power`/`avg_hr` and within-block `drift_pct`); `pauses` are timer-stop breaks in minutes from ride start; `rep_to_rep_drift` is the avg-HR drift from the first work block to the last at equal effort (present only with ≥2 work blocks). `hr_drift_pct` at the top level is the trimmed effort-window figure (warm-up/cool-down excluded, not computed across breaks).
 - `ride_notes`: `type='ride'` notes linked to this workout, concatenated with ` | `.
 - `general_notes`: `type='note'` notes linked to this workout, concatenated with ` | `.
 
