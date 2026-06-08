@@ -3,6 +3,7 @@ package analysis
 import (
 	"encoding/json"
 	"math"
+	"os"
 	"testing"
 	"time"
 
@@ -554,5 +555,144 @@ func TestCompute_VariabilityIndex(t *testing.T) {
 	mNoPower := Compute(&fitpkg.ParsedFIT{Session: fitpkg.Session{DurationSec: 60}, Records: noPower}, testZones)
 	if mNoPower.VariabilityIndex != 0 {
 		t.Errorf("no-power ride: VI=%.3f, want 0", mNoPower.VariabilityIndex)
+	}
+}
+
+func makeRecordsAt(start time.Time, count int, hr uint8, power uint16) []fitpkg.Record {
+	recs := make([]fitpkg.Record, count)
+	for i := range recs {
+		recs[i] = fitpkg.Record{
+			Timestamp: start.Add(time.Duration(i) * time.Second),
+			HeartRate: hr, Power: power, Cadence: 80,
+		}
+	}
+	return recs
+}
+
+// TestCompute_WorkStructure_IntervalSession exercises a 2-block session split by
+// a 5-minute timer pause, with a warm-up and cool-down. Drift must be computed
+// over the working effort only (not the whole file), the structure must show two
+// work blocks + the break, and rep-to-rep drift must reflect the HR rise.
+func TestCompute_WorkStructure_IntervalSession(t *testing.T) {
+	base := time.Date(2026, 6, 2, 16, 0, 0, 0, time.UTC)
+	warm := makeRecordsAt(base, 180, 110, 90)                                 // 3min Z1 warm-up
+	rep1 := makeRecordsAt(base.Add(180*time.Second), 600, 140, 190)           // 10min @190W, HR 140
+	rep2start := base.Add((180 + 600 + 300) * time.Second)                    // after a 5-min pause
+	rep2 := makeRecordsAt(rep2start, 600, 150, 190)                           // 10min @190W, HR 150
+	cool := makeRecordsAt(rep2start.Add(600*time.Second), 180, 120, 90)       // 3min Z1 cool-down
+
+	var records []fitpkg.Record
+	records = append(records, warm...)
+	records = append(records, rep1...)
+	records = append(records, rep2...)
+	records = append(records, cool...)
+
+	pause := fitpkg.PauseInterval{
+		Start: base.Add((180 + 600) * time.Second),
+		End:   rep2start,
+	}
+	p := &fitpkg.ParsedFIT{
+		Session: fitpkg.Session{Pauses: []fitpkg.PauseInterval{pause}},
+		Records: records,
+	}
+	m := Compute(p, testZones)
+
+	if m.WorkSegments == "" {
+		t.Fatal("WorkSegments empty; expected structure for an interval session")
+	}
+	var ws WorkStructure
+	if err := json.Unmarshal([]byte(m.WorkSegments), &ws); err != nil {
+		t.Fatalf("unmarshal WorkSegments: %v (raw: %s)", err, m.WorkSegments)
+	}
+
+	var work, warmups, cools int
+	for _, s := range ws.Segments {
+		switch s.Kind {
+		case "work":
+			work++
+		case "warmup":
+			warmups++
+		case "cooldown":
+			cools++
+		}
+	}
+	if work != 2 {
+		t.Errorf("work blocks = %d, want 2", work)
+	}
+	if warmups != 1 || cools != 1 {
+		t.Errorf("warmup=%d cooldown=%d, want 1 and 1", warmups, cools)
+	}
+	if len(ws.Pauses) != 1 {
+		t.Fatalf("pauses = %d, want 1", len(ws.Pauses))
+	}
+	if d := ws.Pauses[0].DurMin; d < 4.5 || d > 5.5 {
+		t.Errorf("pause DurMin = %.1f, want ~5.0", d)
+	}
+	if ws.RepToRepDrift == nil || *ws.RepToRepDrift < 5 {
+		t.Errorf("RepToRepDrift = %v, want >5%% (HR 140→150)", ws.RepToRepDrift)
+	}
+
+	// Headline drift is the effort-window (rep1 vs rep2) figure, ~7%.
+	if m.HRDriftPct < 5 || m.HRDriftPct > 9 {
+		t.Errorf("HRDriftPct = %.2f, want ~7 (rep1→rep2, warm-up/cool-down trimmed)", m.HRDriftPct)
+	}
+}
+
+// TestCompute_WorkStructure_SteadyRideEmitsNothing locks in backward
+// compatibility: a plain steady ride with no pauses produces no work structure
+// and the headline drift equals the old whole-stream split.
+func TestCompute_WorkStructure_SteadyRideEmitsNothing(t *testing.T) {
+	records := makeRecordsAt(time.Date(2026, 6, 6, 15, 0, 0, 0, time.UTC), 1200, 140, 150)
+	p := &fitpkg.ParsedFIT{Records: records}
+	m := Compute(p, testZones)
+
+	if m.WorkSegments != "" {
+		t.Errorf("WorkSegments = %q, want empty for steady ride", m.WorkSegments)
+	}
+	wantDrift, wantDec := computeDecoupling(records)
+	if m.HRDriftPct != wantDrift || m.DecouplingPct != wantDec {
+		t.Errorf("steady headline (%.3f,%.3f) != whole-stream split (%.3f,%.3f)",
+			m.HRDriftPct, m.DecouplingPct, wantDrift, wantDec)
+	}
+}
+
+// TestCompute_WorkStructure_RealJune2 validates against the real prod FIT that
+// triggered this work: 2×20min @ ~195W with a ~5min pause. The whole-file split
+// reported 7.3%; the trimmed effort-window figure must be materially lower, and
+// the structure must surface two work blocks + the break. Skips when the
+// (git-ignored) FIT fixture isn't present.
+func TestCompute_WorkStructure_RealJune2(t *testing.T) {
+	const path = "../../testdata/fit_files/462311366.fit"
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("fixture %s not present: %v", path, err)
+	}
+	parsed, err := fitpkg.ParseFile(path)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	m := Compute(parsed, DefaultZoneConfig)
+
+	if m.WorkSegments == "" {
+		t.Fatal("WorkSegments empty for the June 2 interval session")
+	}
+	var ws WorkStructure
+	if err := json.Unmarshal([]byte(m.WorkSegments), &ws); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var work int
+	for _, s := range ws.Segments {
+		if s.Kind == "work" {
+			work++
+		}
+	}
+	if work != 2 {
+		t.Errorf("work blocks = %d, want 2", work)
+	}
+	if len(ws.Pauses) != 1 {
+		t.Errorf("pauses = %d, want 1", len(ws.Pauses))
+	}
+	// Whole-file split was 7.33%; trimmed effort window should be clearly lower.
+	if m.HRDriftPct >= 7.0 {
+		t.Errorf("HRDriftPct = %.2f, want < 7.0 (warm-up/cool-down trimmed)", m.HRDriftPct)
 	}
 }
