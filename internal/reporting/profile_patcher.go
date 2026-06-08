@@ -77,12 +77,25 @@ type WeekMetrics struct {
 	WeekEnding string
 	TotalTSS   float64
 	KeySession string
-	AvgDrift   float64
+	// AvgDrift is the mean Pa:HR drift over *steady* rides only (see
+	// ComputeWeekMetrics). HasDrift is false when no steady ride qualified, in
+	// which case the prompt receives "n/a" rather than a misleading 0.0%.
+	AvgDrift float64
+	HasDrift bool
 }
+
+// steadyDriftVIMax is the Variability Index ceiling under which a ride counts as
+// steady enough for its Pa:HR drift to be meaningful. Above it the effort was
+// too intermittent for decoupling to mean anything.
+const steadyDriftVIMax = 1.10
 
 func buildPatchPrompt(loader *PromptLoader, currentProfile, reportNarrative string, m WeekMetrics) string {
 	if loader == nil {
 		loader = defaultPromptLoader
+	}
+	avgDrift := "n/a"
+	if m.HasDrift {
+		avgDrift = fmt.Sprintf("%.1f%%", m.AvgDrift)
 	}
 	return loader.Render(CapProfilePatch, KindUser, map[string]string{
 		"current_profile":  currentProfile,
@@ -90,7 +103,7 @@ func buildPatchPrompt(loader *PromptLoader, currentProfile, reportNarrative stri
 		"week_ending":      m.WeekEnding,
 		"total_tss":        fmt.Sprintf("%.0f", m.TotalTSS),
 		"key_session":      m.KeySession,
-		"avg_drift":        fmt.Sprintf("%.1f", m.AvgDrift),
+		"avg_drift":        avgDrift,
 	})
 }
 
@@ -387,7 +400,10 @@ func ComputeWeekMetrics(input *ReportInput) WeekMetrics {
 				bestSession = fmt.Sprintf("%s %s %s", r.Date.Format(time.DateOnly), dur, pwr)
 			}
 		}
-		if r.HRDriftPct != nil {
+		// Drift is only meaningful for steady efforts. Exclude interval/rest
+		// sessions (those carry a WorkSegments structure) and variable rides
+		// (high VI) so a hard 2x20 isn't blended into the week's figure.
+		if r.HRDriftPct != nil && isSteadyRide(r) {
 			totalDrift += *r.HRDriftPct
 			driftCount++
 		}
@@ -397,7 +413,22 @@ func ComputeWeekMetrics(input *ReportInput) WeekMetrics {
 	wm.KeySession = bestSession
 	if driftCount > 0 {
 		wm.AvgDrift = totalDrift / float64(driftCount)
+		wm.HasDrift = true
 	}
 
 	return wm
+}
+
+// isSteadyRide reports whether a ride's Pa:HR drift is meaningful — i.e. the
+// effort was held roughly constant. Interval/rest sessions (which carry a
+// WorkSegments structure, e.g. a 2x20 split by a break) and intermittent rides
+// (VI above steadyDriftVIMax) are excluded.
+func isSteadyRide(r RideSummary) bool {
+	if r.WorkSegments != nil && *r.WorkSegments != "" {
+		return false
+	}
+	if r.VariabilityIndex == nil || *r.VariabilityIndex >= steadyDriftVIMax {
+		return false
+	}
+	return true
 }

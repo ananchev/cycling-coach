@@ -210,14 +210,15 @@ Your task is to produce a small JSON patch for exactly three sections of the pro
 - Week ending: {{week_ending}}
 - Total TSS: {{total_tss}}
 - Key session: {{key_session}}
-- Average HR drift: {{avg_drift}}%
+- Average HR drift (steady rides only; interval/variable rides excluded): {{avg_drift}}
 
 ## Instructions
 
 Produce a JSON object with exactly three fields:
 
 1. "recent_weeks_row": A single markdown table row to append to the "## Recent training weeks" table.
-   Format: "| <week ending date> | <TSS> | <key session summary> | <avg drift>% | <brief note> |"
+   Format: "| <week ending date> | <TSS> | <key session summary> | <steady-ride avg drift> | <brief note> |"
+   Use the "Average HR drift" value verbatim (it already carries "%" or "n/a"); it reflects steady rides only, so do not treat it as characterising an interval session.
    Keep the key session summary under 30 characters. The note should be a short forward-looking comment.
 
 2. "milestones": An object mapping milestone numbers (as strings "1" through "7") to their updated status.

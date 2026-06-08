@@ -389,6 +389,7 @@ func TestComputeWeekMetrics_SumsTSSAndAveragesDrift(t *testing.T) {
 	drift1, drift2 := 4.0, 6.0
 	dur := 60.0
 	pwr := 150.0
+	vi := 1.0 // steady — qualifies for the drift average
 
 	input := &reporting.ReportInput{
 		Type:      storage.ReportTypeWeeklyReport,
@@ -396,18 +397,20 @@ func TestComputeWeekMetrics_SumsTSSAndAveragesDrift(t *testing.T) {
 		WeekEnd:   time.Date(2026, 4, 18, 0, 0, 0, 0, time.UTC),
 		Rides: []reporting.RideSummary{
 			{
-				Date:        time.Date(2026, 4, 13, 0, 0, 0, 0, time.UTC),
-				DurationMin: &dur,
-				AvgPower:    &pwr,
-				TSS:         &tss1,
-				HRDriftPct:  &drift1,
+				Date:             time.Date(2026, 4, 13, 0, 0, 0, 0, time.UTC),
+				DurationMin:      &dur,
+				AvgPower:         &pwr,
+				TSS:              &tss1,
+				HRDriftPct:       &drift1,
+				VariabilityIndex: &vi,
 			},
 			{
-				Date:        time.Date(2026, 4, 15, 0, 0, 0, 0, time.UTC),
-				DurationMin: &dur,
-				AvgPower:    &pwr,
-				TSS:         &tss2,
-				HRDriftPct:  &drift2,
+				Date:             time.Date(2026, 4, 15, 0, 0, 0, 0, time.UTC),
+				DurationMin:      &dur,
+				AvgPower:         &pwr,
+				TSS:              &tss2,
+				HRDriftPct:       &drift2,
+				VariabilityIndex: &vi,
 			},
 		},
 	}
@@ -417,8 +420,8 @@ func TestComputeWeekMetrics_SumsTSSAndAveragesDrift(t *testing.T) {
 	if wm.TotalTSS != 200.0 {
 		t.Errorf("TotalTSS = %.0f, want 200", wm.TotalTSS)
 	}
-	if wm.AvgDrift != 5.0 {
-		t.Errorf("AvgDrift = %.1f, want 5.0", wm.AvgDrift)
+	if !wm.HasDrift || wm.AvgDrift != 5.0 {
+		t.Errorf("AvgDrift = %.1f (HasDrift=%v), want 5.0 / true", wm.AvgDrift, wm.HasDrift)
 	}
 	if wm.WeekEnding != "Apr 18, 2026" {
 		t.Errorf("WeekEnding = %q, want Apr 18, 2026", wm.WeekEnding)
@@ -443,6 +446,74 @@ func TestComputeWeekMetrics_NoRides(t *testing.T) {
 	}
 	if wm.AvgDrift != 0 {
 		t.Errorf("AvgDrift = %.1f, want 0", wm.AvgDrift)
+	}
+}
+
+// TestComputeWeekMetrics_ExcludesIntervalAndVariableRides locks in that the
+// weekly drift figure draws from steady rides only: a hard interval session
+// (has WorkSegments) and a variable ride (high VI) are excluded, so their drift
+// doesn't blend into — and contradict — the per-session number.
+func TestComputeWeekMetrics_ExcludesIntervalAndVariableRides(t *testing.T) {
+	dur, pwr := 60.0, 150.0
+	steadyVI, variableVI := 1.0, 1.30
+	steadyDrift := 2.0
+	intervalDrift := 7.3 // the 2x20 session
+	variableDrift := 9.0
+	ws := `{"segments":[{"kind":"work","start_min":0,"dur_min":20}],"pauses":[{"start_min":20,"dur_min":5}]}`
+
+	input := &reporting.ReportInput{
+		Type:      storage.ReportTypeWeeklyReport,
+		WeekStart: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+		WeekEnd:   time.Date(2026, 6, 7, 0, 0, 0, 0, time.UTC),
+		Rides: []reporting.RideSummary{
+			{ // steady endurance — qualifies
+				Date: time.Date(2026, 6, 6, 0, 0, 0, 0, time.UTC),
+				DurationMin: &dur, AvgPower: &pwr,
+				HRDriftPct: &steadyDrift, VariabilityIndex: &steadyVI,
+			},
+			{ // 2x20 interval session — excluded via WorkSegments despite low VI
+				Date: time.Date(2026, 6, 2, 0, 0, 0, 0, time.UTC),
+				DurationMin: &dur, AvgPower: &pwr,
+				HRDriftPct: &intervalDrift, VariabilityIndex: &steadyVI,
+				WorkSegments: &ws,
+			},
+			{ // variable ride — excluded via high VI
+				Date: time.Date(2026, 6, 4, 0, 0, 0, 0, time.UTC),
+				DurationMin: &dur, AvgPower: &pwr,
+				HRDriftPct: &variableDrift, VariabilityIndex: &variableVI,
+			},
+		},
+	}
+
+	wm := reporting.ComputeWeekMetrics(input)
+	if !wm.HasDrift {
+		t.Fatal("HasDrift = false, want true (one steady ride qualifies)")
+	}
+	if wm.AvgDrift != steadyDrift {
+		t.Errorf("AvgDrift = %.1f, want %.1f (only the steady ride counts)", wm.AvgDrift, steadyDrift)
+	}
+}
+
+// TestComputeWeekMetrics_NoSteadyRidesHasNoDrift confirms HasDrift is false when
+// every ride is interval/variable, so the prompt renders "n/a" not a fake 0.0%.
+func TestComputeWeekMetrics_NoSteadyRidesHasNoDrift(t *testing.T) {
+	dur, pwr := 60.0, 150.0
+	vi := 1.0
+	drift := 7.3
+	ws := `{"segments":[],"pauses":[{"start_min":20,"dur_min":5}]}`
+	input := &reporting.ReportInput{
+		Type:      storage.ReportTypeWeeklyReport,
+		WeekStart: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+		WeekEnd:   time.Date(2026, 6, 7, 0, 0, 0, 0, time.UTC),
+		Rides: []reporting.RideSummary{{
+			Date: time.Date(2026, 6, 2, 0, 0, 0, 0, time.UTC),
+			DurationMin: &dur, AvgPower: &pwr,
+			HRDriftPct: &drift, VariabilityIndex: &vi, WorkSegments: &ws,
+		}},
+	}
+	wm := reporting.ComputeWeekMetrics(input)
+	if wm.HasDrift {
+		t.Errorf("HasDrift = true, want false (no steady rides)")
 	}
 }
 
