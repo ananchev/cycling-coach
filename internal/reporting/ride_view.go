@@ -43,8 +43,13 @@ func FormatWorkoutZoneDetail(w *storage.WorkoutWithMetrics) string {
 	hasCadenceDist := w.CadLT70Pct != nil
 	hasPowerTimeline := w.ZoneTimeline != nil && *w.ZoneTimeline != ""
 	hasHRTimeline := w.HRZoneTimeline != nil && *w.HRZoneTimeline != ""
-	if !hasZones && !hasCadenceDist && !hasPowerTimeline && !hasHRTimeline {
+	ws := parseWorkStructure(w.WorkSegments)
+	if !hasZones && !hasCadenceDist && !hasPowerTimeline && !hasHRTimeline && ws == nil {
 		return ""
+	}
+	var ridePauses []pauseWindowView
+	if ws != nil {
+		ridePauses = ws.Pauses
 	}
 
 	var b strings.Builder
@@ -63,19 +68,22 @@ func FormatWorkoutZoneDetail(w *storage.WorkoutWithMetrics) string {
 			derefFloat(w.CadLT70Pct), derefFloat(w.Cad70To85Pct), derefFloat(w.Cad85To100Pct), derefFloat(w.CadGE100Pct))
 	}
 
-	if hasPowerTimeline {
-		if hasZones {
+	if ws != nil {
+		if hasZones || hasCadenceDist {
 			b.WriteString("\n")
 		}
+		b.WriteString(renderWorkStructure(ws))
+	}
+
+	if hasPowerTimeline {
+		b.WriteString("\n")
 		b.WriteString("Power zone timeline:\n")
-		b.WriteString(formatZoneTimeline(*w.ZoneTimeline))
+		b.WriteString(formatZoneTimeline(*w.ZoneTimeline, ridePauses))
 	}
 	if hasHRTimeline {
-		if hasZones || hasPowerTimeline {
-			b.WriteString("\n")
-		}
+		b.WriteString("\n")
 		b.WriteString("HR zone timeline:\n")
-		b.WriteString(formatHRZoneTimeline(*w.HRZoneTimeline))
+		b.WriteString(formatHRZoneTimeline(*w.HRZoneTimeline, ridePauses))
 	}
 
 	return strings.TrimSpace(b.String())

@@ -349,3 +349,95 @@ func TestBuildPrompt_IncludesStructuredBodyMetricsBlock(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildPrompt_IntervalSessionStructure exercises the interval/rest rendering:
+// the fused timeline must be split at the timer break, a Session-structure block
+// with per-work-block averages and rep-to-rep drift must appear, and the
+// athlete's same-day ride note must sit inline with the ride.
+func TestBuildPrompt_IntervalSessionStructure(t *testing.T) {
+	weekStart := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	rideDate := time.Date(2026, 6, 2, 18, 14, 0, 0, time.UTC)
+
+	pz1 := 20.0
+	zoneTimeline := `[{"zone":1,"start_min":0,"duration_min":5,"avg_power":133},` +
+		`{"zone":3,"start_min":5,"duration_min":45,"avg_power":194},` +
+		`{"zone":1,"start_min":50,"duration_min":5,"avg_power":120}]`
+	hrTimeline := `[{"zone":3,"start_min":0,"duration_min":50,"avg_hr":141}]`
+	rep := -7.0
+	workSegments := `{"segments":[` +
+		`{"kind":"warmup","start_min":0,"dur_min":5,"avg_power":133},` +
+		`{"kind":"work","start_min":5,"dur_min":20,"avg_power":195,"avg_hr":138},` +
+		`{"kind":"work","start_min":30,"dur_min":20,"avg_power":194,"avg_hr":150},` +
+		`{"kind":"cooldown","start_min":50,"dur_min":5,"avg_power":120}],` +
+		`"pauses":[{"start_min":25,"dur_min":5}],"rep_to_rep_drift":7.2}`
+	_ = rep
+	noteText := "2x20min at 195W with 5 min break in between, ran out of power"
+
+	input := &reporting.ReportInput{
+		Type:           storage.ReportTypeWeeklyReport,
+		WeekStart:      weekStart,
+		WeekEnd:        weekStart.Add(6 * 24 * time.Hour),
+		AthleteProfile: "FTP: 251W",
+		Rides: []reporting.RideSummary{{
+			Date:           rideDate,
+			WorkoutType:    "Biking Indoor",
+			PwrZ1Pct:       &pz1,
+			ZoneTimeline:   &zoneTimeline,
+			HRZoneTimeline: &hrTimeline,
+			WorkSegments:   &workSegments,
+		}},
+		Notes: []reporting.NoteSummary{{
+			Timestamp: rideDate.Add(time.Hour),
+			Type:      storage.NoteTypeRide,
+			Text:      &noteText,
+		}},
+	}
+
+	prompt := reporting.BuildPrompt(input)
+
+	for _, want := range []string{
+		"Session structure (timer split",
+		"Block 1",
+		"Block 2",
+		"break (no pedalling)",       // break injected into the timeline
+		"Rep-to-rep HR drift",        // explicit rep-to-rep signal
+		"Athlete note(s) for this ride",
+		"ran out of power",           // the note text, inline with the ride
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing %q", want)
+		}
+	}
+
+	// The fused 45-min Z3 block must no longer render as one continuous segment.
+	if strings.Contains(prompt, "45 min  194W avg") {
+		t.Errorf("timeline still shows the fused 45-min block; break not injected")
+	}
+}
+
+// TestBuildPrompt_SteadyRideNoStructureBlock confirms a plain ride with no
+// WorkSegments renders no Session-structure block and no break markers.
+func TestBuildPrompt_SteadyRideNoStructureBlock(t *testing.T) {
+	weekStart := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	pz1 := 5.0
+	zoneTimeline := `[{"zone":2,"start_min":0,"duration_min":120,"avg_power":150}]`
+	input := &reporting.ReportInput{
+		Type:           storage.ReportTypeWeeklyReport,
+		WeekStart:      weekStart,
+		WeekEnd:        weekStart.Add(6 * 24 * time.Hour),
+		AthleteProfile: "FTP: 251W",
+		Rides: []reporting.RideSummary{{
+			Date:         weekStart.Add(24 * time.Hour),
+			WorkoutType:  "Biking Outdoor",
+			PwrZ1Pct:     &pz1,
+			ZoneTimeline: &zoneTimeline,
+		}},
+	}
+	prompt := reporting.BuildPrompt(input)
+	if strings.Contains(prompt, "Session structure (timer split") {
+		t.Errorf("steady ride should not render a Session structure block")
+	}
+	if strings.Contains(prompt, "break (no pedalling)") {
+		t.Errorf("steady ride should not render break markers")
+	}
+}

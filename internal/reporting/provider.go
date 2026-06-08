@@ -66,6 +66,9 @@ type RideSummary struct {
 	ZoneTimeline *string
 	// HR zone timeline — JSON array of {zone, start_min, duration_min, avg_hr}
 	HRZoneTimeline *string
+	// WorkSegments — JSON WorkStructure (warm-up/work/cool-down blocks + pause
+	// windows + rep-to-rep drift). Nil for rides with no interval/rest structure.
+	WorkSegments *string
 }
 
 // NoteSummary is a per-note digest assembled for the report prompt.

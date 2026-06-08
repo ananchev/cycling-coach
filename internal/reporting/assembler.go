@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -67,6 +68,7 @@ func AssembleInput(ctx context.Context, db *sql.DB, profilePath string, reportTy
 			rs.CadGE100Pct = metrics.CadGE100Pct
 			rs.ZoneTimeline = metrics.ZoneTimeline
 			rs.HRZoneTimeline = metrics.HRZoneTimeline
+			rs.WorkSegments = metrics.WorkSegments
 		}
 
 		rides = append(rides, rs)
@@ -223,6 +225,7 @@ func renderRidesBlock(input *ReportInput) string {
 		)
 	}
 	b.WriteString("\nVI (Variability Index) = NP/AvgPower. VI ≥1.15 signals intermittent/stop-go riding — use power zone percentages as the primary effort signal for those rides rather than the zone timeline.\n")
+	b.WriteString("Drift% is Pa:HR decoupling over the working effort only (warm-up/cool-down trimmed, computed within work blocks, not across timer breaks). Where a \"Session structure\" block appears below, it — together with any athlete note describing how the session was actually ridden (intervals, breaks, deliberate power changes, how it felt) — is the authoritative account of the session; prefer it over inferring structure from the fused zone percentages.\n")
 	b.WriteString("\n")
 
 	for _, r := range input.Rides {
@@ -230,7 +233,9 @@ func renderRidesBlock(input *ReportInput) string {
 		hasCadenceDist := r.CadLT70Pct != nil
 		hasPowerTimeline := r.ZoneTimeline != nil && *r.ZoneTimeline != ""
 		hasHRTimeline := r.HRZoneTimeline != nil && *r.HRZoneTimeline != ""
-		if !hasZones && !hasCadenceDist && !hasPowerTimeline && !hasHRTimeline {
+		rideNotes := sameDayRideNotes(input, r.Date)
+		ws := parseWorkStructure(r.WorkSegments)
+		if !hasZones && !hasCadenceDist && !hasPowerTimeline && !hasHRTimeline && ws == nil && len(rideNotes) == 0 {
 			continue
 		}
 		fmt.Fprintf(&b, "### %s %s\n\n", r.Date.Format("2006-01-02"), r.WorkoutType)
@@ -256,15 +261,99 @@ func renderRidesBlock(input *ReportInput) string {
 			b.WriteString("\n")
 		}
 
+		var pauses []pauseWindowView
+		if ws != nil {
+			pauses = ws.Pauses
+		}
+
+		if ws != nil {
+			b.WriteString("\n")
+			b.WriteString(renderWorkStructure(ws))
+		}
+
 		if hasPowerTimeline {
 			b.WriteString("\nPower zone timeline:\n")
-			b.WriteString(formatZoneTimeline(*r.ZoneTimeline))
+			b.WriteString(formatZoneTimeline(*r.ZoneTimeline, pauses))
 		}
 		if hasHRTimeline {
 			b.WriteString("\nHR zone timeline:\n")
-			b.WriteString(formatHRZoneTimeline(*r.HRZoneTimeline))
+			b.WriteString(formatHRZoneTimeline(*r.HRZoneTimeline, pauses))
+		}
+		if len(rideNotes) > 0 {
+			b.WriteString("\nAthlete note(s) for this ride:\n")
+			for _, n := range rideNotes {
+				b.WriteString("- ")
+				if n.RPE != nil {
+					fmt.Fprintf(&b, "RPE=%d — ", *n.RPE)
+				}
+				if n.Text != nil {
+					b.WriteString(strings.TrimSpace(*n.Text))
+				}
+				b.WriteString("\n")
+			}
 		}
 		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// sameDayRideNotes returns the ride-type notes logged on the same calendar day
+// as a ride, so the athlete's own account of the session sits next to its
+// computed metrics rather than in a separate notes block.
+func sameDayRideNotes(input *ReportInput, date time.Time) []NoteSummary {
+	var out []NoteSummary
+	for _, n := range input.Notes {
+		if n.Type != storage.NoteTypeRide {
+			continue
+		}
+		if n.Text == nil || strings.TrimSpace(*n.Text) == "" {
+			continue
+		}
+		if sameCalendarDay(n.Timestamp, date) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func sameCalendarDay(a, b time.Time) bool {
+	ay, am, ad := a.Date()
+	by, bm, bd := b.Date()
+	return ay == by && am == bm && ad == bd
+}
+
+// renderWorkStructure prints the per-block breakdown of an interval/rest session
+// (warm-up, each work effort with its avg power/HR, the breaks between them, and
+// cool-down) plus rep-to-rep HR drift — the structure that the fused zone
+// percentages alone cannot convey.
+func renderWorkStructure(ws *workStructureView) string {
+	if ws == nil || len(ws.Segments) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Session structure (timer split into work blocks at breaks):\n")
+	work := 0
+	for _, s := range ws.Segments {
+		span := fmt.Sprintf("%s–%s (%.0f min)", formatClock(s.StartMin), formatClock(s.StartMin+s.DurMin), s.DurMin)
+		switch s.Kind {
+		case "warmup":
+			fmt.Fprintf(&b, "- Warm-up: %s, %.0fW\n", span, s.AvgPower)
+		case "cooldown":
+			fmt.Fprintf(&b, "- Cool-down: %s, %.0fW\n", span, s.AvgPower)
+		case "work":
+			work++
+			line := fmt.Sprintf("- Block %d: %s, %.0fW, %.0fbpm", work, span, s.AvgPower, s.AvgHR)
+			if s.DriftPct != 0 {
+				line += fmt.Sprintf(" (within-block drift %+.1f%%)", s.DriftPct)
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+	for _, p := range ws.Pauses {
+		fmt.Fprintf(&b, "- Break: %.0f-min stop at %s (no pedalling)\n", p.DurMin, formatClock(p.StartMin))
+	}
+	if ws.RepToRepDrift != nil {
+		fmt.Fprintf(&b, "Rep-to-rep HR drift (first work block → last, at equal effort): %+.1f%%\n", *ws.RepToRepDrift)
 	}
 	return b.String()
 }
@@ -441,13 +530,59 @@ func formatPeriodCalendar(start, end time.Time) string {
 	return b.String()
 }
 
+// pauseWindowView / workSegmentView / workStructureView mirror the
+// analysis.WorkStructure JSON so the renderer can decode it without importing
+// the analysis package.
+type pauseWindowView struct {
+	StartMin float64 `json:"start_min"`
+	DurMin   float64 `json:"dur_min"`
+}
+
+type workSegmentView struct {
+	Kind     string  `json:"kind"`
+	StartMin float64 `json:"start_min"`
+	DurMin   float64 `json:"dur_min"`
+	AvgPower float64 `json:"avg_power"`
+	AvgHR    float64 `json:"avg_hr"`
+	DriftPct float64 `json:"drift_pct"`
+}
+
+type workStructureView struct {
+	Segments      []workSegmentView `json:"segments"`
+	Pauses        []pauseWindowView `json:"pauses"`
+	RepToRepDrift *float64          `json:"rep_to_rep_drift"`
+}
+
+// parseWorkStructure decodes ride_metrics.work_segments; returns nil when absent
+// or unparseable so callers can fall back to the unstructured rendering.
+func parseWorkStructure(jsonStr *string) *workStructureView {
+	if jsonStr == nil || *jsonStr == "" {
+		return nil
+	}
+	var ws workStructureView
+	if err := json.Unmarshal([]byte(*jsonStr), &ws); err != nil {
+		return nil
+	}
+	return &ws
+}
+
+// formatClock renders minutes-from-start as m:ss.
+func formatClock(min float64) string {
+	m := int(min)
+	s := int((min - float64(m)) * 60)
+	return fmt.Sprintf("%d:%02d", m, s)
+}
+
 // formatZoneTimeline converts the JSON zone timeline into a human-readable block.
-// Input: [{"zone":2,"start_min":0,"duration_min":12,"avg_power":155}, ...]
+// When pauses fall inside a segment (a timer-stop break), the segment is split
+// at the break and a labelled gap line is inserted, so two work efforts joined
+// only by a pause no longer read as one continuous block.
+//
 // Output:
 //
 //	0:00–0:12  Z2  12 min  155W avg
 //	0:12–0:32  Z4  20 min  240W avg
-func formatZoneTimeline(jsonStr string) string {
+func formatZoneTimeline(jsonStr string, pauses []pauseWindowView) string {
 	type seg struct {
 		Zone        int     `json:"zone"`
 		StartMin    float64 `json:"start_min"`
@@ -460,20 +595,14 @@ func formatZoneTimeline(jsonStr string) string {
 	}
 	var sb strings.Builder
 	for _, s := range segs {
-		startM := int(s.StartMin)
-		startS := int((s.StartMin - float64(startM)) * 60)
-		endMin := s.StartMin + s.DurationMin
-		endM := int(endMin)
-		endS := int((endMin - float64(endM)) * 60)
-		fmt.Fprintf(&sb, "%d:%02d–%d:%02d  Z%d  %.0f min  %.0fW avg\n",
-			startM, startS, endM, endS, s.Zone, s.DurationMin, s.AvgPower)
+		writeTimelineSeg(&sb, s.Zone, s.StartMin, s.StartMin+s.DurationMin, s.AvgPower, "W", pauses)
 	}
 	return sb.String()
 }
 
 // formatHRZoneTimeline converts the JSON HR zone timeline into a human-readable block.
 // Input: [{"zone":2,"start_min":0,"duration_min":12,"avg_hr":132}, ...]
-func formatHRZoneTimeline(jsonStr string) string {
+func formatHRZoneTimeline(jsonStr string, pauses []pauseWindowView) string {
 	type seg struct {
 		Zone        int     `json:"zone"`
 		StartMin    float64 `json:"start_min"`
@@ -486,15 +615,33 @@ func formatHRZoneTimeline(jsonStr string) string {
 	}
 	var sb strings.Builder
 	for _, s := range segs {
-		startM := int(s.StartMin)
-		startS := int((s.StartMin - float64(startM)) * 60)
-		endMin := s.StartMin + s.DurationMin
-		endM := int(endMin)
-		endS := int((endMin - float64(endM)) * 60)
-		fmt.Fprintf(&sb, "%d:%02d–%d:%02d  Z%d  %.0f min  %.0fbpm avg\n",
-			startM, startS, endM, endS, s.Zone, s.DurationMin, s.AvgHR)
+		writeTimelineSeg(&sb, s.Zone, s.StartMin, s.StartMin+s.DurationMin, s.AvgHR, "bpm", pauses)
 	}
 	return sb.String()
+}
+
+// writeTimelineSeg prints one zone segment [startMin,endMin], splicing a labelled
+// break line wherever a pause falls strictly inside it. unit is "W" or "bpm".
+func writeTimelineSeg(sb *strings.Builder, zone int, startMin, endMin, avg float64, unit string, pauses []pauseWindowView) {
+	inside := make([]pauseWindowView, 0)
+	for _, p := range pauses {
+		if p.StartMin > startMin+0.01 && p.StartMin < endMin-0.01 {
+			inside = append(inside, p)
+		}
+	}
+	sort.Slice(inside, func(i, j int) bool { return inside[i].StartMin < inside[j].StartMin })
+
+	cursor := startMin
+	emit := func(from, to float64) {
+		fmt.Fprintf(sb, "%s–%s  Z%d  %.0f min  %.0f%s avg\n",
+			formatClock(from), formatClock(to), zone, to-from, avg, unit)
+	}
+	for _, p := range inside {
+		emit(cursor, p.StartMin)
+		fmt.Fprintf(sb, "          ⏸ %.0f-min break (no pedalling)\n", p.DurMin)
+		cursor = p.StartMin + p.DurMin
+	}
+	emit(cursor, endMin)
 }
 
 func fmtOptFloat(v *float64, format string) string {
