@@ -334,6 +334,11 @@ var migrations = []string{
 	// Migration: add variability index (NP/avg power) to ride_metrics.
 	`ALTER TABLE ride_metrics ADD COLUMN variability_index REAL`,
 
+	// Migration: add work-segment structure (JSON) to ride_metrics. Splits the
+	// active stream at timer pauses + leading/trailing warm-up/cool-down, and
+	// carries per-block summaries plus rep-to-rep drift. See internal/analysis.
+	`ALTER TABLE ride_metrics ADD COLUMN work_segments TEXT`,
+
 	// plan_revisions: append-only history of edits to a weekly_plan row.
 	// Snapshotting is lazy — see internal/reporting/plan_editor.go. The
 	// initial app-generated plan is captured as version=1 on the first MCP

@@ -61,6 +61,39 @@ func TestUpsertRideMetrics_InsertAndGet(t *testing.T) {
 	}
 }
 
+func TestUpsertRideMetrics_WorkSegmentsRoundTrip(t *testing.T) {
+	db := openTestDB(t)
+	wid := insertTestWorkout(t, db, "metrics-w-003")
+
+	m := newTestMetrics(wid)
+	js := `{"rep_to_rep_drift":7.3,"segments":[{"kind":"work","start_min":5,"dur_min":20}]}`
+	m.WorkSegments = &js
+	if err := UpsertRideMetrics(db, m); err != nil {
+		t.Fatalf("UpsertRideMetrics: %v", err)
+	}
+
+	got, err := GetRideMetrics(db, wid)
+	if err != nil {
+		t.Fatalf("GetRideMetrics: %v", err)
+	}
+	if got.WorkSegments == nil || *got.WorkSegments != js {
+		t.Errorf("WorkSegments = %v, want %q", got.WorkSegments, js)
+	}
+
+	// A nil WorkSegments must survive as NULL, not empty string.
+	m.WorkSegments = nil
+	if err := UpsertRideMetrics(db, m); err != nil {
+		t.Fatalf("second UpsertRideMetrics: %v", err)
+	}
+	got, err = GetRideMetrics(db, wid)
+	if err != nil {
+		t.Fatalf("GetRideMetrics after nil: %v", err)
+	}
+	if got.WorkSegments != nil {
+		t.Errorf("WorkSegments = %v, want nil", *got.WorkSegments)
+	}
+}
+
 func TestUpsertRideMetrics_UpdatesOnConflict(t *testing.T) {
 	db := openTestDB(t)
 	wid := insertTestWorkout(t, db, "metrics-w-002")
