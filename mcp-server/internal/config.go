@@ -44,6 +44,13 @@ type Config struct {
 	// MCP_PLAN_WRITES_ENABLED toggle. get_plan_edit_context stays available
 	// regardless — pure read.
 	PlanWritesEnabled bool
+	// CloseBlockEnabled gates registration of the six agent-driven close-block
+	// preview/write tools (preview_block_report, submit_block_report,
+	// preview_profile_update, update_athlete_profile, preview_next_plan,
+	// create_next_plan). When false the tools are not registered at all.
+	// Defence-in-depth with the app-side MCP_CLOSE_BLOCK_ENABLED toggle.
+	// get_close_block_context stays available regardless — pure read.
+	CloseBlockEnabled bool
 }
 
 // LoadConfig reads configuration from environment variables and returns a validated Config.
@@ -67,6 +74,7 @@ func LoadConfig() (*Config, error) {
 		PromptWritesEnabled:   getEnvBool("MCP_PROMPT_WRITES_ENABLED"),
 		PromptPreviewTokenTTL: getEnvDuration("MCP_PROMPT_PREVIEW_TTL", 5*time.Minute),
 		PlanWritesEnabled:     getEnvBool("MCP_PLAN_WRITES_ENABLED"),
+		CloseBlockEnabled:     getEnvBool("MCP_CLOSE_BLOCK_ENABLED"),
 	}
 	if c.AppBaseURL == "" {
 		return nil, fmt.Errorf("MCP_APP_BASE_URL is required")

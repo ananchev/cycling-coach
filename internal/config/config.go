@@ -68,6 +68,15 @@ type Config struct {
 	// MCP_PLAN_WRITES_ENABLED toggle.
 	MCPPlanWritesEnabled bool
 
+	// MCPCloseBlockEnabled gates the three agent-driven close-block write
+	// endpoints under /api/mcp/v1/block (report, profile, plan). False
+	// (default) makes those PUTs return 403; the read-only close-context
+	// endpoint is unaffected. This is the agent-authored counterpart to the
+	// admin-UI close-block flow (Orchestrator.GenerateCloseBlock) — the MCP
+	// agent supplies the content instead of a server-side Claude call.
+	// Defence-in-depth with the MCP server's own MCP_CLOSE_BLOCK_ENABLED toggle.
+	MCPCloseBlockEnabled bool
+
 	// AppEnv is a free-form label shown in the admin UI banner so a developer
 	// running the app locally against testdata/ (via scripts/dev/start-dev-stack.sh, which
 	// flips production hostnames at NPM) can tell the active tab apart from a
@@ -113,6 +122,7 @@ func Load() (*Config, error) {
 		MCPPromptWritesEnabled: envBool("MCP_PROMPT_WRITES_ENABLED"),
 		MCPWritablePrompts:     splitCSV(os.Getenv("MCP_WRITABLE_PROMPTS")),
 		MCPPlanWritesEnabled:   envBool("MCP_PLAN_WRITES_ENABLED"),
+		MCPCloseBlockEnabled:   envBool("MCP_CLOSE_BLOCK_ENABLED"),
 
 		AppEnv: strings.ToLower(envOrDefault("APP_ENV", "prod")),
 

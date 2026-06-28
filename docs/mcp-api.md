@@ -466,6 +466,122 @@ with the preview/update flow guarded by a confirm token bound to
 
 ---
 
+## Agent-driven close-block API *(GET always; PUT opt-in)*
+
+Lets the **MCP-connected agent author** the close of a training block: it writes
+the block report, the patched athlete profile, and the next plan. Unlike the
+admin-UI close-block (`POST /api/report/close-block` → `GenerateCloseBlock`,
+which calls Claude server-side), nothing here invokes Anthropic — the agent
+supplies the content, the app only validates, renders, and persists. The three
+writes are off by default and gated by `MCP_CLOSE_BLOCK_ENABLED`; the
+close-context GET is always available (Bearer-gated only).
+
+### GET /api/mcp/v1/block/close-context
+
+Returns the block window plus everything the agent needs to author the writes.
+Optional query params `block_end` (default today) and `initial_block_start`
+(bootstrap, first close only) preview a specific window.
+
+```json
+{
+  "window":             { "from": "2026-05-11", "to": "2026-05-17" },
+  "bootstrap_required": false,
+  "report_exists":      false,
+  "suggested_plan_window": { "from": "2026-05-18", "to": "2026-05-24" },
+  "plan_exists":        false,
+  "block_context_markdown":   "<assembled BuildPrompt grounding for the block>",
+  "recent_report_narratives": [
+    { "week_start": "2026-04-27", "week_end": "2026-05-03", "narrative": "<markdown>" }
+  ],
+  "athlete_profile_markdown": "<markdown>"
+}
+```
+
+`bootstrap_required` is `true` when no prior `weekly_report` exists (the write
+must then supply `initial_block_start`; `window.from` is a 28-day hint).
+`report_exists`/`plan_exists` warn that a submit would overwrite that window's
+row (`UpsertReport` keys on `type + week_start`).
+
+### PUT /api/mcp/v1/block/report
+
+Persists the agent-authored `weekly_report` for the closed block. The start is
+inferred from the latest saved report (or `initial_block_start`). Body:
+
+```json
+{
+  "block_end":           "YYYY-MM-DD",
+  "initial_block_start": "YYYY-MM-DD",  // first-ever close only
+  "summary":             "<string>",
+  "narrative":           "<markdown>",
+  "change_rationale":    "<string, REQUIRED>",
+  "user_prompt":         "<string>",     // optional synthetic marker
+  "source_note":         "<string>",     // optional
+  "overwrite":           false           // optional; required to replace an existing report
+}
+```
+
+Validators follow the app's report convention (the same `output_format_block`
+the generator uses): `summary` non-empty and ≤ 5 lines (compact, Telegram-style
+plain text), `narrative` ≥ 300 chars, `change_rationale` non-empty. The
+window-inference errors (no prior report without `initial_block_start`; end
+before inferred start) return `400`. When a report already exists for the
+resolved window and `overwrite` is not `true`, the write returns `409` with a
+message instructing to confirm and pass `overwrite=true`. Response:
+
+```json
+{ "report_id": 51, "type": "weekly_report", "week_start": "2026-05-11", "week_end": "2026-05-17", "applied_at": "2026-05-18T07:30:00Z" }
+```
+
+### PUT /api/mcp/v1/block/plan
+
+Creates the next `weekly_plan` for an explicit window (the agent picks it).
+Distinct from `PUT /plans/current`, which edits an *already-open* plan. Body:
+
+```json
+{
+  "week_start":       "YYYY-MM-DD",
+  "week_end":         "YYYY-MM-DD",
+  "summary":          "<string>",
+  "narrative":        "<markdown>",
+  "change_rationale": "<string, REQUIRED>",
+  "user_prompt":      "<string>",   // optional
+  "source_note":      "<string>",   // optional
+  "overwrite":        false         // optional; required to replace an existing plan
+}
+```
+
+Validators: `summary` ≤ 1000, `narrative` ≥ 300, **plus** every ISO date in
+`[week_start, week_end]` present in the narrative and a sane forward window
+(`week_end ≥ week_start`, ≤ 14 days). An existing plan for `week_start` without
+`overwrite=true` returns `409`. Response shape matches the report write
+(`"type": "weekly_plan"`). The overwrite gate is the realistic collision case
+here, since the agent supplies `week_start` directly.
+
+### PUT /api/mcp/v1/block/profile
+
+Overwrites the athlete profile with agent-authored markdown, after the same
+8-protected-section + length validation `EvolveProfile` uses, preserving a
+timestamped backup. Body:
+
+```json
+{ "markdown": "<full profile markdown>", "change_rationale": "<string, REQUIRED>" }
+```
+
+`400` when a protected section is missing or the body is under 500 chars.
+Response:
+
+```json
+{ "backup_path": "/data/athlete-profile.2026-05-18T07-31.md", "applied_at": "2026-05-18T07:31:00Z" }
+```
+
+All three PUTs return `403` when `MCP_CLOSE_BLOCK_ENABLED=false`. The MCP server
+wraps these in seven tools — `get_close_block_context` plus a
+preview→confirm-token→write pair for each of report, profile, and plan — with
+each token bound to `(close_block, target, sha256(content))`. See
+`mcp-server/README.md` → **Close-block tools**.
+
+---
+
 ## Excluded fields
 
 The DTO layer must never select or return these fields regardless of the query:

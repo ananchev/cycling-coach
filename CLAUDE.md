@@ -139,6 +139,7 @@ The MCP server is a separate process with its own entrypoint (`mcp-server/cmd/se
 - `MCP_PROMPT_WRITES_ENABLED` — when `true`, the two prompt-mutation endpoints under `/api/mcp/v1/prompts/{filename}` are exposed. Default `false` (writes return 403).
 - `MCP_WRITABLE_PROMPTS` — comma-separated allowlist of override filenames the write endpoints accept. Empty/unset means **no writes are accepted** even with `MCP_PROMPT_WRITES_ENABLED=true` (fail closed). The single literal value `all` is a convenience sentinel that opens every registered template.
 - `MCP_PLAN_WRITES_ENABLED` — when `true`, the two plan-mutation endpoints under `/api/mcp/v1/plans/current` (`PUT`, `PATCH /end`) are exposed. Default `false` (writes return 403). `GET /api/mcp/v1/plans/current` is always available regardless — pure read.
+- `MCP_CLOSE_BLOCK_ENABLED` — when `true`, the three agent-driven close-block write endpoints under `/api/mcp/v1/block` (`PUT /report`, `PUT /profile`, `PUT /plan`) are exposed. Default `false` (writes return 403). `GET /api/mcp/v1/block/close-context` is always available regardless — pure read. This is the agent-authored counterpart to the admin-UI close-block (`Orchestrator.GenerateCloseBlock`): the MCP agent supplies the content instead of a server-side Claude call.
 - `WYZE_SIDECAR_URL`
 - `WYZE_EMAIL`
 - `WYZE_PASSWORD`
@@ -261,6 +262,27 @@ Defence-in-depth gates parallel the prompt-write design:
 
 Schema: append-only `plan_revisions(plan_id, version, summary_text, narrative_text, full_html, system_prompt, user_prompt, week_end, source, source_note, created_at)`. `source` is one of `app_generate` | `mcp_update_content` | `mcp_extend_end`. The schema supports a future `rollback_current_plan(version)` tool — not in scope today.
 
+## Current Agent-Driven Close-Block Via MCP
+
+The MCP server can close a whole training period from interactive chat with the **MCP-connected agent as the author** — it reasons over the block and writes the report, a patched athlete profile, and the next plan. This is distinct from `Orchestrator.GenerateCloseBlock` (the admin-UI `POST /api/report/close-block` flow), which asks a *server-side* Claude to generate that content. That server-side flow is unchanged and still owns the admin path. The MCP path makes **no Anthropic call**: the agent supplies the content; the app only validates, renders (`RenderHTML`), and persists (`UpsertReport`). Because there's no multi-minute Claude call, the writes are synchronous — none of the 202/async/runner machinery the admin close-block uses applies here.
+
+The window logic is shared: `reporting.ResolveCloseBlockWindow(db, blockEnd, initialBlockStart)` is a provider-free package func (the `Orchestrator` method delegates to it) — block start is the day after the latest `weekly_report`, with a one-time `initial_block_start` bootstrap when none exists. Seven tools:
+
+- `get_close_block_context` (read-only, always available) — inferred window + `bootstrap_required` + overwrite warnings (`report_exists`/`plan_exists`) + assembled block grounding (`BuildPrompt`) + up-to-3 recent report narratives for continuity + athlete profile markdown, in one call.
+- `preview_block_report` / `submit_block_report` — write the closed-block `weekly_report`. Report content follows the same convention an app-generated report does (the convention lives in the report prompt's `output_format_block`, which the context tool surfaces verbatim): the **summary** is a compact Telegram-style blurb (non-empty, ≤ 5 lines, plain text) and the **narrative** is full markdown coaching analysis (≥ 300 chars). The persisted row carries the current profile as `system_prompt` and an `[mcp:submit_block_report …]` marker as `user_prompt`.
+- `preview_profile_update` / `update_athlete_profile` — overwrite the athlete profile with agent-authored markdown, reusing the same 8-protected-section + ≥500-char validation as `EvolveProfile` and the same timestamped backup. No structured audit store — the file backup is the recovery path.
+- `preview_next_plan` / `create_next_plan` — create the next `weekly_plan` for an explicit window. Distinct from `update_current_plan`, which edits an *already-open* plan; here there is no open plan yet (the just-closed report now matches the prior plan). Plan content gets the full validators: length floors plus per-day ISO date anchors across `[week_start, week_end]` and a ≤14-day forward window.
+
+Defence-in-depth gates parallel the plan-write design:
+
+1. MCP server registers the six preview/write tools only when its own `MCP_CLOSE_BLOCK_ENABLED=true`. `get_close_block_context` registers unconditionally.
+2. App rejects `PUT /api/mcp/v1/block/{report,profile,plan}` with 403 unless its own `MCP_CLOSE_BLOCK_ENABLED=true`. `GET /api/mcp/v1/block/close-context` is always available.
+3. Each preview mints a single-use confirm token (`CBT_` prefix, shared store/TTL) bound to `(kind=close_block, target, sha256(content))` where target is `"report"` / `"profile"` / `"plan"` — so a stale agent can't substitute different content between preview and write.
+4. Always-on server-side validators (in `internal/reporting/agent_close.go` and `profile_writer.go`) re-run on every write; each write requires a non-empty `change_rationale`.
+5. Cross-flow replay rejected: a prompt- or plan-write token can't be used as a close-block token (and vice versa) because the store's `take()` enforces `kind` match.
+
+Note on overwrite: `UpsertReport` keys on `(type, week_start)`, so a submit *can* overwrite an existing row, but never silently. Each write defaults to **refuse** (`409 Conflict`, message instructs to pass `overwrite=true`) when a report/plan already exists for the target window; the agent must obtain the athlete's explicit confirmation and re-submit with `overwrite=true`. The close-context warnings (`report_exists`/`plan_exists`) surface the collision up front. In practice the guard fires mainly on the **plan** path — the agent supplies an explicit `week_start` that can collide — whereas the report window is inferred (day after the latest report) and naturally lands on a fresh window.
+
 ## Current Telegram Behavior
 
 Implemented inbound commands:
@@ -341,6 +363,13 @@ Plan-mutation MCP API (Bearer-gated by `MCP_API_KEY`; `GET` always available, `P
 - `GET /api/mcp/v1/plans/current` — returns the current open plan (latest `weekly_plan` with no matching `weekly_report`) plus the grounding bundle the calling model conforms its edits to: athlete profile markdown, canonical plan-generation instructions, last weekly_report narrative, rides done so far in this window. 404 when no open plan exists.
 - `PUT /api/mcp/v1/plans/current` — body `{"summary", "narrative", "new_week_end"?, "change_rationale", "user_prompt"?, "source_note"?}`. Snapshots the prior plan state to `plan_revisions` (lazy v1+v2 on the first MCP edit), re-renders `full_html`, updates the reports row. Always runs the always-on validators (summary ≤ 1000 chars, narrative ≥ 300 chars, narrative must contain every ISO date in `[week_start, week_end]`, optional `new_week_end` is extend-only and within 14 days of `week_start`).
 - `PATCH /api/mcp/v1/plans/current/end` — body `{"new_week_end", "source_note"?}`. Metadata-only extension; extend-only (rejects shrinking — that's the close-block flow). Snapshots before update.
+
+Agent-driven close-block MCP API (Bearer-gated by `MCP_API_KEY`; `GET` always available, `PUT`s gated by `MCP_CLOSE_BLOCK_ENABLED`). Agent-authored — no server-side Claude call (contrast `POST /api/report/close-block`):
+
+- `GET /api/mcp/v1/block/close-context` — optional query `block_end`, `initial_block_start`. Returns the inferred block window, `bootstrap_required`, `report_exists`/`plan_exists` overwrite warnings, `suggested_plan_window`, the assembled block grounding (`BuildPrompt`), up-to-3 recent report narratives, and the athlete profile markdown.
+- `PUT /api/mcp/v1/block/report` — body `{"block_end", "initial_block_start"?, "summary", "narrative", "change_rationale", "user_prompt"?, "source_note"?, "overwrite"?}`. Resolves the window via `ResolveCloseBlockWindow`, validates the report convention (summary ≤ 5 lines, narrative ≥ 300), renders + upserts a `weekly_report`. Window-inference errors and content failures return 400; an existing report for the window without `overwrite=true` returns 409.
+- `PUT /api/mcp/v1/block/plan` — body `{"week_start", "week_end", "summary", "narrative", "change_rationale", "user_prompt"?, "source_note"?, "overwrite"?}`. Validates length floors + per-day ISO date anchors + ≤14-day forward window, renders + upserts a `weekly_plan`. An existing plan for `week_start` without `overwrite=true` returns 409.
+- `PUT /api/mcp/v1/block/profile` — body `{"markdown", "change_rationale"}`. Validates 8 protected sections + ≥500 chars, backs up the prior profile, overwrites. Returns `{"backup_path", "applied_at"}`.
 
 Not implemented despite older docs:
 

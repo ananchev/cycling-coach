@@ -72,7 +72,8 @@ func NewRouter(cfg *config.Config, db *sql.DB, auth *wahoo.AuthHandler, syncer *
 	mountMCPRoutes(r, db, cfg.AthleteProfilePath, cfg.MCPAPIKey, orch.PromptLoader(), MCPWriteOptions{
 		Enabled:  cfg.MCPPromptWritesEnabled,
 		Writable: cfg.MCPWritablePrompts,
-	}, MCPPlanWriteOptions{Enabled: cfg.MCPPlanWritesEnabled})
+	}, MCPPlanWriteOptions{Enabled: cfg.MCPPlanWritesEnabled},
+		MCPCloseBlockOptions{Enabled: cfg.MCPCloseBlockEnabled})
 
 	return r
 }

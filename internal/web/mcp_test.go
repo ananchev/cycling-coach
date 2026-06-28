@@ -320,7 +320,7 @@ func TestGetWorkout_IncludesWorkStructure(t *testing.T) {
 func TestMCPRoutes_AllMounted(t *testing.T) {
 	store := openMCPTestDB(t)
 	r := chi.NewRouter()
-	mountMCPRoutes(r, store.DB(), mcpTestProfilePath, "", reporting.NewPromptLoader(""), MCPWriteOptions{}, MCPPlanWriteOptions{})
+	mountMCPRoutes(r, store.DB(), mcpTestProfilePath, "", reporting.NewPromptLoader(""), MCPWriteOptions{}, MCPPlanWriteOptions{}, MCPCloseBlockOptions{})
 
 	paths := []string{
 		"/api/mcp/v1/profile",

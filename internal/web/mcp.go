@@ -264,7 +264,7 @@ type MCPWriteOptions struct {
 // planWriteOpts gates the three plan-mutation endpoints under /plans/current
 // (GET stays read-only and is mounted regardless; PUT/PATCH return 403 from
 // inside the handler when Enabled is false).
-func mountMCPRoutes(r chi.Router, db *sql.DB, profilePath, apiKey string, loader *reporting.PromptLoader, writeOpts MCPWriteOptions, planWriteOpts MCPPlanWriteOptions) {
+func mountMCPRoutes(r chi.Router, db *sql.DB, profilePath, apiKey string, loader *reporting.PromptLoader, writeOpts MCPWriteOptions, planWriteOpts MCPPlanWriteOptions, closeBlockOpts MCPCloseBlockOptions) {
 	h := &mcpHandlers{db: db, profilePath: profilePath, prompts: loader, writeOpts: writeOpts}
 	r.Route("/api/mcp/v1", func(r chi.Router) {
 		r.Use(mcpBearerAuth(apiKey))
@@ -286,6 +286,11 @@ func mountMCPRoutes(r chi.Router, db *sql.DB, profilePath, apiKey string, loader
 		r.Delete("/prompts/{filename}", h.deletePromptOverride)
 		// Plan mutation — see internal/web/mcp_plans.go.
 		mountMCPPlanRoutes(r, db, profilePath, planWriteOpts)
+		// Agent-driven close-block (report + profile + plan writes) — see
+		// internal/web/mcp_close_block.go. The GET close-context route is
+		// always mounted; the PUT writes are gated inside the handlers by
+		// MCP_CLOSE_BLOCK_ENABLED.
+		mountMCPCloseBlockRoutes(r, db, profilePath, closeBlockOpts)
 	})
 }
 

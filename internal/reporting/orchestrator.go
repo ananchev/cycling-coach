@@ -140,24 +140,38 @@ func (o *Orchestrator) Generate(ctx context.Context, reportType storage.ReportTy
 // validates the inputs without doing any expensive work. The HTTP layer calls
 // this synchronously to surface input errors before kicking off the (long-running)
 // async generation; GenerateCloseBlock calls it internally too.
+//
+// It delegates to the package-level ResolveCloseBlockWindow so the same window
+// logic is reachable without an Orchestrator (and therefore without a Claude
+// provider) — the agent-driven MCP close-block path needs only the window, not
+// the server-side generator.
 func (o *Orchestrator) ResolveCloseBlockWindow(blockEnd time.Time, initialBlockStart *time.Time) (time.Time, time.Time, error) {
-	lastClosed, err := storage.GetLatestReport(o.db, storage.ReportTypeWeeklyReport)
+	return ResolveCloseBlockWindow(o.db, blockEnd, initialBlockStart)
+}
+
+// ResolveCloseBlockWindow is the provider-free core of close-block window
+// inference. The block starts on the day after the latest weekly report's end
+// date; when no prior weekly report exists, initialBlockStart must be provided
+// (the one-time bootstrap). Returns the [blockStart, blockEnd] pair (both date-
+// only) or an error describing why the window can't be resolved.
+func ResolveCloseBlockWindow(db *sql.DB, blockEnd time.Time, initialBlockStart *time.Time) (time.Time, time.Time, error) {
+	lastClosed, err := storage.GetLatestReport(db, storage.ReportTypeWeeklyReport)
 	var blockStart time.Time
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			if initialBlockStart == nil || initialBlockStart.IsZero() {
-				return time.Time{}, time.Time{}, fmt.Errorf("reporting.Orchestrator.ResolveCloseBlockWindow: no prior weekly report exists; provide an initial block start for the first close-block run")
+				return time.Time{}, time.Time{}, fmt.Errorf("reporting.ResolveCloseBlockWindow: no prior weekly report exists; provide an initial block start for the first close-block run")
 			}
 			blockStart = dateOnly(*initialBlockStart)
 		} else {
-			return time.Time{}, time.Time{}, fmt.Errorf("reporting.Orchestrator.ResolveCloseBlockWindow: latest weekly report: %w", err)
+			return time.Time{}, time.Time{}, fmt.Errorf("reporting.ResolveCloseBlockWindow: latest weekly report: %w", err)
 		}
 	} else {
 		blockStart = dateOnly(lastClosed.WeekEnd).AddDate(0, 0, 1)
 	}
 	blockEnd = dateOnly(blockEnd)
 	if blockEnd.Before(blockStart) {
-		return time.Time{}, time.Time{}, fmt.Errorf("reporting.Orchestrator.ResolveCloseBlockWindow: block end %s is before inferred block start %s", blockEnd.Format("2006-01-02"), blockStart.Format("2006-01-02"))
+		return time.Time{}, time.Time{}, fmt.Errorf("reporting.ResolveCloseBlockWindow: block end %s is before inferred block start %s", blockEnd.Format("2006-01-02"), blockStart.Format("2006-01-02"))
 	}
 	return blockStart, blockEnd, nil
 }

@@ -26,7 +26,7 @@ func plansTestRouter(t *testing.T, opts MCPPlanWriteOptions) (http.Handler, *sto
 	}
 	t.Cleanup(func() { store.Close() })
 	r := chi.NewRouter()
-	mountMCPRoutes(r, store.DB(), mcpTestProfilePath, "", reporting.NewPromptLoader(""), MCPWriteOptions{}, opts)
+	mountMCPRoutes(r, store.DB(), mcpTestProfilePath, "", reporting.NewPromptLoader(""), MCPWriteOptions{}, opts, MCPCloseBlockOptions{})
 	return r, store
 }
 

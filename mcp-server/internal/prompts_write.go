@@ -16,8 +16,9 @@ import (
 type previewTokenKind string
 
 const (
-	previewTokenKindPrompt previewTokenKind = "prompt"
-	previewTokenKindPlan   previewTokenKind = "plan"
+	previewTokenKindPrompt     previewTokenKind = "prompt"
+	previewTokenKindPlan       previewTokenKind = "plan"
+	previewTokenKindCloseBlock previewTokenKind = "close_block"
 )
 
 // previewToken couples a (kind, target, sha256(body)) tuple so the update
@@ -115,6 +116,8 @@ func tokenPrefix(kind previewTokenKind) string {
 	switch kind {
 	case previewTokenKindPlan:
 		return "PLT_"
+	case previewTokenKindCloseBlock:
+		return "CBT_"
 	default:
 		return "PCT_"
 	}

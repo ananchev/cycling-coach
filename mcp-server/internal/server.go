@@ -33,8 +33,79 @@ func NewServer(cfg *Config, client *AppClient) *mcp.Server {
 	if cfg.PlanWritesEnabled {
 		registerPlanWriteTools(s, client, tokens)
 	}
+	// get_close_block_context is read-only and registered unconditionally; the
+	// six preview/write tools register only when close-block writes are on.
+	registerCloseBlockReadTools(s, client)
+	if cfg.CloseBlockEnabled {
+		registerCloseBlockWriteTools(s, client, tokens)
+	}
 	registerPrompts(s)
 	return s
+}
+
+// registerCloseBlockReadTools wires get_close_block_context. Pure read —
+// registered unconditionally so the agent can inspect the close-block window
+// and grounding without requiring MCP_CLOSE_BLOCK_ENABLED.
+func registerCloseBlockReadTools(s *mcp.Server, client *AppClient) {
+	addTool(s, client, &mcp.Tool{
+		Name:        "get_close_block_context",
+		Description: "Returns everything needed to close the current training block as the authoring agent: the inferred block window (and whether a bootstrap initial_block_start is required on a first-ever close), overwrite warnings for the report/plan windows, the assembled block grounding (same view the report generator uses), the up-to-3 most recent report narratives for continuity, and the athlete profile markdown. Call this first, reason over it, then author the report, the patched profile, and the next plan.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, toolGetCloseBlockContext)
+}
+
+// registerCloseBlockWriteTools wires the three preview→write pairs for the
+// agent-authored close-block flow. Only called when MCP_CLOSE_BLOCK_ENABLED=true
+// so claude.ai's connector cannot toggle them on otherwise. The destructive
+// writes carry destructiveHint so the client prompts the user before executing.
+func registerCloseBlockWriteTools(s *mcp.Server, client *AppClient, store *promptTokenStore) {
+	addTool(s, client, &mcp.Tool{
+		Name:        "preview_block_report",
+		Description: "Step 1 of writing the closed-block report. Validates the proposed summary + narrative and returns a single-use confirm token (withheld when validation fails, with the reasons inline). Read-only — nothing is persisted.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, func(ctx context.Context, c *AppClient, in previewBlockReportInput) (*mcp.CallToolResult, any, error) {
+		return toolPreviewBlockReport(ctx, c, store, in)
+	})
+
+	addTool(s, client, &mcp.Tool{
+		Name:        "submit_block_report",
+		Description: "Step 2: persists the agent-authored weekly_report for the closed block after validating the confirm_token (bound to block_end + content) and a non-empty change_rationale. The window start is inferred from the latest saved report. If a report already exists for the window the write is rejected with a conflict unless overwrite=true — set that ONLY after the athlete explicitly confirms replacing it.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptrBool(true), IdempotentHint: true, ReadOnlyHint: false},
+	}, func(ctx context.Context, c *AppClient, in submitBlockReportInput) (*mcp.CallToolResult, any, error) {
+		return toolSubmitBlockReport(ctx, c, store, in)
+	})
+
+	addTool(s, client, &mcp.Tool{
+		Name:        "preview_profile_update",
+		Description: "Step 1 of patching the athlete profile. Validates the proposed full markdown (length floor + all 8 protected section headings present) and returns a single-use confirm token. Read-only.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, func(ctx context.Context, c *AppClient, in previewProfileUpdateInput) (*mcp.CallToolResult, any, error) {
+		return toolPreviewProfileUpdate(ctx, c, store, in)
+	})
+
+	addTool(s, client, &mcp.Tool{
+		Name:        "update_athlete_profile",
+		Description: "Step 2: overwrites the athlete profile with the agent-authored markdown after validating the confirm_token and change_rationale. The previous profile is preserved as a timestamped backup. The app re-validates the 8 protected sections before writing.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptrBool(true), IdempotentHint: true, ReadOnlyHint: false},
+	}, func(ctx context.Context, c *AppClient, in updateProfileInput) (*mcp.CallToolResult, any, error) {
+		return toolUpdateAthleteProfile(ctx, c, store, in)
+	})
+
+	addTool(s, client, &mcp.Tool{
+		Name:        "preview_next_plan",
+		Description: "Step 1 of creating the next plan. Validates the proposed summary + narrative + window (per-day ISO date anchors, ≤14-day forward window) and returns a single-use confirm token. Read-only.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, func(ctx context.Context, c *AppClient, in previewNextPlanInput) (*mcp.CallToolResult, any, error) {
+		return toolPreviewNextPlan(ctx, c, store, in)
+	})
+
+	addTool(s, client, &mcp.Tool{
+		Name:        "create_next_plan",
+		Description: "Step 2: persists the agent-authored weekly_plan for the supplied window after validating the confirm_token and change_rationale. If a plan already exists for week_start the write is rejected with a conflict unless overwrite=true — set that ONLY after the athlete explicitly confirms replacing it. This creates a fresh plan — use update_current_plan to edit an already-open one.",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: ptrBool(true), IdempotentHint: true, ReadOnlyHint: false},
+	}, func(ctx context.Context, c *AppClient, in createNextPlanInput) (*mcp.CallToolResult, any, error) {
+		return toolCreateNextPlan(ctx, c, store, in)
+	})
 }
 
 // registerPromptWriteTools wires the preview / update / reset tools used to

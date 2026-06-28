@@ -142,10 +142,10 @@ func (c *AppClient) do(ctx context.Context, method, path string, body []byte) ([
 //
 // Mapping:
 //   - *AppError with 400      → ToolError carrying the app's reason (validation
-//                               failures from the write endpoints land here so
-//                               Claude can show the operator which checks failed)
+//     failures from the write endpoints land here so
+//     Claude can show the operator which checks failed)
 //   - *AppError with 403      → ToolError carrying the app's reason (writes
-//                               disabled / filename not in allowlist)
+//     disabled / filename not in allowlist)
 //   - *AppError with 404      → NotFoundError
 //   - *AppError other 4xx/5xx → AppUnavailableError with the status code
 //   - network/context error   → AppUnavailableError wrapping the raw error
@@ -153,7 +153,9 @@ func MapAppError(err error) (*mcp.CallToolResult, any, error) {
 	var appErr *AppError
 	if errors.As(err, &appErr) {
 		switch appErr.StatusCode {
-		case http.StatusBadRequest, http.StatusForbidden:
+		case http.StatusBadRequest, http.StatusForbidden, http.StatusConflict:
+			// 409 carries the "already exists; pass overwrite=true" message —
+			// surface it as a tool error so the agent can confirm with the user.
 			return ToolError(extractErrorMessage(appErr.Body))
 		case http.StatusNotFound:
 			return NotFoundError("resource")

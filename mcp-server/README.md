@@ -84,9 +84,30 @@ required `change_rationale`, app-side validators run before persistence.
 | `update_current_plan` | Destructive. Validates the token, requires a non-empty `change_rationale`, proxies the write to the app. App snapshots the previous plan state to `plan_revisions` before mutating the live `reports` row. |
 | `extend_current_plan_end` | Destructive. Metadata-only extension of `week_end`. Extend-only — rejects any value at or before the current `week_end`. No confirm token: backup chain in `plan_revisions` is the safety net. |
 
-Token-store note: prompt and plan flows share one in-memory store, with a
-`kind` field that prevents cross-flow replay. A prompt token can't commit a
-plan edit and vice versa — the store's `take()` enforces the match.
+### Close-block tools (opt-in for writes; read tool always available)
+
+This is the **agent-driven** counterpart to the admin-UI close-block. The
+admin flow (`POST /api/report/close-block`) asks a *server-side* Claude to write
+the report and plan; these tools instead let the **MCP-connected agent author**
+the content itself — the report, a patched athlete profile, and the next plan —
+and the app only validates, renders, and persists. No Anthropic call happens in
+this path.
+
+`get_close_block_context` is registered unconditionally. When
+`MCP_CLOSE_BLOCK_ENABLED=true` six more tools register: a
+preview→confirm-token→write pair for each of report, profile, and plan. Same
+defence-in-depth as the other write flows.
+
+| Tool | What it does |
+|------|--------------|
+| `get_close_block_context` | Read-only. Returns the inferred block window (and whether a bootstrap `initial_block_start` is required), overwrite warnings, the assembled block grounding, the up-to-3 most recent report narratives, and the athlete profile. Call first, reason over it, then author the three writes. |
+| `preview_block_report` / `submit_block_report` | Write the closed-block `weekly_report`. Preview validates summary (≤ 5 lines, Telegram-style) + narrative and mints a `CBT_` token bound to `(close_block, "report", sha256(block_end + initial + content))`; submit requires the token + `change_rationale`. Submitting over an existing report returns 409 unless `overwrite=true` (set only after the athlete confirms). |
+| `preview_profile_update` / `update_athlete_profile` | Patch the athlete profile. Preview validates the 8 protected sections + length; update writes (app re-validates and backs up the prior profile). Token target `"profile"`. |
+| `preview_next_plan` / `create_next_plan` | Create the next `weekly_plan` for an explicit window (distinct from `update_current_plan`, which edits an already-open plan). Preview validates content + per-day date anchors + a ≤14-day window. Token target `"plan"`. Creating over an existing plan for that `week_start` returns 409 unless `overwrite=true` (set only after the athlete confirms). |
+
+Token-store note: prompt, plan, and close-block flows share one in-memory store,
+with a `kind` field that prevents cross-flow replay. A token minted in one flow
+can't commit a write in another — the store's `take()` enforces the match.
 
 ## Prompt templates
 
@@ -128,6 +149,7 @@ one. A ready-to-edit template lives in [`.env.example`](.env.example).
 | `MCP_PROMPT_WRITES_ENABLED` | `false` | Registers `preview_prompt_change`, `update_prompt`, and `reset_prompt`. When false the tools are not registered at all (claude.ai can't even toggle them on). |
 | `MCP_PROMPT_PREVIEW_TTL` | `5m` | How long a preview confirm token stays valid. Shared between prompt and plan flows (same in-memory store, distinguished by `kind`). |
 | `MCP_PLAN_WRITES_ENABLED` | `false` | Registers `preview_plan_update`, `update_current_plan`, and `extend_current_plan_end`. `get_plan_edit_context` is registered unconditionally. |
+| `MCP_CLOSE_BLOCK_ENABLED` | `false` | Registers the six agent-driven close-block write tools (`preview/submit_block_report`, `preview_profile_update`/`update_athlete_profile`, `preview_next_plan`/`create_next_plan`). `get_close_block_context` is registered unconditionally. The app must also set `MCP_CLOSE_BLOCK_ENABLED=true`. |
 
 ### App connectivity (production)
 

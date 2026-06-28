@@ -682,3 +682,94 @@ the 14-day-from-`week_start` window, or not parseable as YYYY-MM-DD.
 **Response 403**: writes disabled.
 **Response 404**: no open plan exists.
 
+### 16. GET /api/mcp/v1/block/close-context
+
+Read-only. Returns the inferred block window plus the agent-authoring grounding
+bundle. Optional query params `block_end` (default today) and
+`initial_block_start` preview a specific window. Always available (Bearer-gated).
+
+**Response 200**:
+
+```json
+{
+  "window":             { "from": "<YYYY-MM-DD>", "to": "<YYYY-MM-DD>" },
+  "bootstrap_required": <bool>,
+  "report_exists":      <bool>,
+  "suggested_plan_window": { "from": "<YYYY-MM-DD>", "to": "<YYYY-MM-DD>" },
+  "plan_exists":        <bool>,
+  "block_context_markdown":   "<string>",
+  "recent_report_narratives": [ { "week_start": "<YYYY-MM-DD>", "week_end": "<YYYY-MM-DD>", "narrative": "<string>" } ],
+  "athlete_profile_markdown": "<string>"
+}
+```
+
+### 17. PUT /api/mcp/v1/block/report  *(write — opt-in)*
+
+Persists an agent-authored `weekly_report` for the closed block. Gated by
+`MCP_CLOSE_BLOCK_ENABLED`. Window start inferred from the latest saved report.
+
+**Request body**:
+
+```json
+{
+  "block_end": "<YYYY-MM-DD>", "initial_block_start": "<YYYY-MM-DD>",
+  "summary": "<string>", "narrative": "<string>",
+  "change_rationale": "<string>", "user_prompt": "<string>", "source_note": "<string>",
+  "overwrite": <bool>
+}
+```
+
+**Response 200**:
+
+```json
+{ "report_id": <int>, "type": "weekly_report", "week_start": "<YYYY-MM-DD>", "week_end": "<YYYY-MM-DD>", "applied_at": "<RFC3339>" }
+```
+
+**Response 400**: content convention (summary non-empty ≤ 5 lines, narrative ≥
+300, change_rationale non-empty) or window inference (no prior report without
+`initial_block_start`; end before start). **403**: writes disabled.
+**409**: a report already exists for the window and `overwrite` is not `true`.
+
+### 18. PUT /api/mcp/v1/block/plan  *(write — opt-in)*
+
+Creates a `weekly_plan` for the supplied window (distinct from PUT
+/plans/current, which edits an open plan). Same gating.
+
+**Request body**:
+
+```json
+{
+  "week_start": "<YYYY-MM-DD>", "week_end": "<YYYY-MM-DD>",
+  "summary": "<string>", "narrative": "<string>",
+  "change_rationale": "<string>", "user_prompt": "<string>", "source_note": "<string>",
+  "overwrite": <bool>
+}
+```
+
+**Response 200**: same shape as endpoint 17 with `"type": "weekly_plan"`.
+**Response 400**: summary ≤ 1000, narrative ≥ 300, per-day ISO date anchors
+across `[week_start, week_end]`, and a sane forward window (≤ 14 days).
+**403**: disabled. **409**: a plan already exists for `week_start` and
+`overwrite` is not `true`.
+
+### 19. PUT /api/mcp/v1/block/profile  *(write — opt-in)*
+
+Overwrites the athlete profile with agent-authored markdown after the
+8-protected-section + ≥500-char validation, preserving a timestamped backup.
+Same gating.
+
+**Request body**:
+
+```json
+{ "markdown": "<string>", "change_rationale": "<string>" }
+```
+
+**Response 200**:
+
+```json
+{ "backup_path": "<string>", "applied_at": "<RFC3339>" }
+```
+
+**Response 400**: missing protected section or under the length floor.
+**403**: writes disabled.
+
