@@ -416,6 +416,8 @@ These are admin display helpers only; they do not change the Claude prompt forma
 
 Key property: **blocks are cut at the ride's own power steps, not at timer pauses.** Segmentation runs over a 30 s centred rolling mean of power (`smoothSeries`, shared with `ComputeZoneTimeline` so both renderings agree on where the steps are), groups samples into runs of roughly constant power, merges runs shorter than 60 s, and then marks a run as `work` when it reaches `workFloorFrac` (0.85) of the ride's peak sustained level. Classification is deliberately **relative, not zone-based** — ERG targets often sit within a few watts of a zone edge, so absolute zones would split identical reps and could read a lead-in as work.
 
+Second key property: **a ride is only labelled when it was actually structured.** `segmentFlatness` measures the duration-weighted coefficient of variation of raw power *inside* each segment. Held targets sit almost still; terrain-driven riding never does, even where its rolling mean happens to plateau. Above `structureMaxCV` (0.15) the segmenter is judged to be slicing a continuum, so no segments are emitted — labelling them `warmup`/`work`/`recovery` would invent a session plan the rider never rode — and drift falls back to the classic whole-ride split. Any timer breaks are still reported, since those are real. Measured across the ride archive the two populations do not overlap (indoor 0.004–0.073, outdoor 0.307–0.651), and note that **Variability Index cannot do this job** — indoor reaches 1.161 while outdoor drops to 1.051.
+
 Consequences worth knowing:
 
 - an indoor ERG session ridden without ever stopping the timer still resolves into its reps; the previous pause-only splitting could not see them
@@ -424,8 +426,10 @@ Consequences worth knowing:
 - headline `hr_drift_pct` / `decoupling_pct` cover the **work efforts only** — warm-up, recoveries and cool-down are excluded, so the figure is not inflated by the HR step between intensities
 - `rep_to_rep_drift` is emitted **only when the first and last work blocks were ridden at comparable power**. Across different intensities the HR difference is an intensity step, not drift, so it is omitted rather than mislabelled
 - each block carries `avg_cadence`, which surfaces within-session cadence fade that a whole-ride mean hides
+- consecutive non-work blocks of the same kind are merged, so a warm-up ridden as a ramp reads as one warm-up rather than three. Work blocks are never merged — consecutive ones are distinct reps
 - structure is persisted only when a ride has something a steady ride wouldn't: ≥ 2 work blocks, or ≥ 1 significant pause. Steady rides store `""` and the headline drift equals the plain whole-effort split
-- `reporting.isSteadyRide` excludes any ride carrying a structure from the weekly average drift, so correct structure detection is also what keeps interval sessions out of that figure
+- a variable-power ride with a break stores a **pauses-only** structure: `pauses` populated, `segments` empty. The renderer emits just the break lines for it, and the breaks still splice into the zone timelines
+- `reporting.isSteadyRide` excludes rides with **≥ 2 work blocks** from the weekly average drift (not merely rides carrying a structure — a pauses-only structure must not disqualify an unstructured ride, whose drift is exactly what that average wants)
 
 ## Current Wyze Behavior
 

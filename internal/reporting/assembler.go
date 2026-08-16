@@ -265,9 +265,9 @@ func renderRidesBlock(input *ReportInput) string {
 			pauses = ws.Pauses
 		}
 
-		if ws != nil {
+		if s := renderWorkStructure(ws); s != "" {
 			b.WriteString("\n")
-			b.WriteString(renderWorkStructure(ws))
+			b.WriteString(s)
 		}
 
 		if hasPowerTimeline {
@@ -327,8 +327,21 @@ func sameCalendarDay(a, b time.Time) bool {
 // at the ride's own power steps, so this is the structure the fused zone
 // percentages alone cannot convey.
 func renderWorkStructure(ws *workStructureView) string {
-	if ws == nil || len(ws.Segments) == 0 {
+	if ws == nil {
 		return ""
+	}
+	// No segments means the ride had no deliberate structure to report (power
+	// wandered with the terrain rather than stepping between held targets).
+	// Any timer breaks are still real, so report those on their own.
+	if len(ws.Segments) == 0 {
+		if len(ws.Pauses) == 0 {
+			return ""
+		}
+		var b strings.Builder
+		for _, p := range ws.Pauses {
+			fmt.Fprintf(&b, "- Break: %.0f-min stop at %s (no pedalling)\n", p.DurMin, formatClock(p.StartMin))
+		}
+		return b.String()
 	}
 	var b strings.Builder
 	b.WriteString("Session structure (segmented at the ride's own power steps):\n")

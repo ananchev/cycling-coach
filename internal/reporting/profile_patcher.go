@@ -420,15 +420,35 @@ func ComputeWeekMetrics(input *ReportInput) WeekMetrics {
 }
 
 // isSteadyRide reports whether a ride's Pa:HR drift is meaningful — i.e. the
-// effort was held roughly constant. Interval/rest sessions (which carry a
-// WorkSegments structure, e.g. a 2x20 split by a break) and intermittent rides
-// (VI above steadyDriftVIMax) are excluded.
+// effort was held roughly constant. Interval sessions (two or more work blocks,
+// e.g. a 2x20) and intermittent rides (VI above steadyDriftVIMax) are excluded.
+//
+// The test is the count of *work blocks*, not the mere presence of a structure:
+// an unstructured ride that happened to include a timer stop carries a
+// pauses-only structure, and its drift is exactly the kind that belongs in the
+// average.
 func isSteadyRide(r RideSummary) bool {
-	if r.WorkSegments != nil && *r.WorkSegments != "" {
+	if countWorkBlocks(r.WorkSegments) >= 2 {
 		return false
 	}
 	if r.VariabilityIndex == nil || *r.VariabilityIndex >= steadyDriftVIMax {
 		return false
 	}
 	return true
+}
+
+// countWorkBlocks returns how many "work" segments a persisted work structure
+// carries; 0 when there is no structure or it can't be parsed.
+func countWorkBlocks(workSegments *string) int {
+	ws := parseWorkStructure(workSegments)
+	if ws == nil {
+		return 0
+	}
+	n := 0
+	for _, s := range ws.Segments {
+		if s.Kind == "work" {
+			n++
+		}
+	}
+	return n
 }

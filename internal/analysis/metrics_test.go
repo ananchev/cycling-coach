@@ -869,3 +869,95 @@ func TestComputeDecoupling_HRDropoutIsNotMeasurable(t *testing.T) {
 		t.Errorf("drift=%.1f decoupling=%.1f, want 0/0 when the first half has no HR", drift, dec)
 	}
 }
+
+// TestCompute_WorkStructure_VariablePowerRideIsNotLabelled covers terrain-driven
+// riding: power wanders continuously instead of stepping between held targets,
+// so the segmenter is slicing a continuum. Naming those slices warm-up/work/
+// cool-down would invent a session plan the rider never rode, so no segments
+// are emitted — only the (real) timer breaks.
+func TestCompute_WorkStructure_VariablePowerRideIsNotLabelled(t *testing.T) {
+	base := time.Date(2026, 8, 13, 7, 0, 0, 0, time.UTC)
+	// A rolling profile: mean power drifts across the ride, and within every
+	// stretch power swings hard the way it does on real terrain.
+	recs := make([]fitpkg.Record, 0, 5400)
+	swing := []int{-70, 55, -40, 80, -60, 30, -25, 65, -50, 45}
+	for i := 0; i < 5400; i++ {
+		mean := 120.0 + 70*math.Sin(float64(i)/900.0)
+		p := mean + float64(swing[i%len(swing)])
+		if p < 0 {
+			p = 0
+		}
+		recs = append(recs, fitpkg.Record{
+			Timestamp: base.Add(time.Duration(i) * time.Second),
+			HeartRate: uint8(125 + 10*math.Sin(float64(i)/900.0)),
+			Power:     uint16(p),
+			Cadence:   80,
+		})
+	}
+
+	pause := fitpkg.PauseInterval{Start: base.Add(3000 * time.Second), End: base.Add(3300 * time.Second)}
+	m := Compute(&fitpkg.ParsedFIT{
+		Session: fitpkg.Session{Pauses: []fitpkg.PauseInterval{pause}},
+		Records: recs,
+	}, testZones)
+
+	if m.WorkSegments == "" {
+		t.Fatal("WorkSegments empty; the 5-min break should still be reported")
+	}
+	var ws WorkStructure
+	if err := json.Unmarshal([]byte(m.WorkSegments), &ws); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(ws.Segments) != 0 {
+		t.Errorf("segments = %d, want 0 — a variable-power ride has no structure to label: %+v",
+			len(ws.Segments), ws.Segments)
+	}
+	if len(ws.Pauses) != 1 {
+		t.Errorf("pauses = %d, want 1 — the break is real even when the structure isn't", len(ws.Pauses))
+	}
+	if ws.RepToRepDrift != nil {
+		t.Errorf("RepToRepDrift = %v, want nil when there are no reps", *ws.RepToRepDrift)
+	}
+	// Drift falls back to the classic whole-ride split, which is what a long
+	// steady ride wants in the first place.
+	wantDrift, _ := computeDecoupling(recs)
+	if m.HRDriftPct != wantDrift {
+		t.Errorf("HRDriftPct = %.3f, want the whole-ride split %.3f", m.HRDriftPct, wantDrift)
+	}
+}
+
+// TestCompute_WorkStructure_RampedWarmupIsOneBlock guards the labelling bug a
+// real outdoor ride exposed: a warm-up ridden as a ramp produced three
+// consecutive "warmup" blocks. Consecutive non-work blocks of the same kind
+// must read as one.
+func TestCompute_WorkStructure_RampedWarmupIsOneBlock(t *testing.T) {
+	base := time.Date(2026, 8, 18, 17, 0, 0, 0, time.UTC)
+	at := func(s int) time.Time { return base.Add(time.Duration(s) * time.Second) }
+
+	records := concatRecords(
+		makeRecordsAt(at(0), 300, 105, 110),    // ramped warm-up, step 1
+		makeRecordsAt(at(300), 300, 115, 135),  // step 2
+		makeRecordsAt(at(600), 300, 122, 160),  // step 3
+		makeRecordsAt(at(900), 900, 152, 235),  // rep 1
+		makeRecordsAt(at(1800), 300, 128, 120), // recovery
+		makeRecordsAt(at(2100), 900, 158, 235), // rep 2
+		makeRecordsAt(at(3000), 600, 130, 140), // cool-down
+	)
+
+	m := Compute(&fitpkg.ParsedFIT{Records: records}, testZones)
+	var ws WorkStructure
+	if err := json.Unmarshal([]byte(m.WorkSegments), &ws); err != nil {
+		t.Fatalf("unmarshal: %v (raw %q)", err, m.WorkSegments)
+	}
+	kinds := map[string]int{}
+	for _, s := range ws.Segments {
+		kinds[s.Kind]++
+	}
+	if kinds["warmup"] != 1 {
+		t.Errorf("warmup blocks = %d, want 1 — a ramped warm-up is still one warm-up: %+v",
+			kinds["warmup"], ws.Segments)
+	}
+	if kinds["work"] != 2 {
+		t.Errorf("work blocks = %d, want 2", kinds["work"])
+	}
+}

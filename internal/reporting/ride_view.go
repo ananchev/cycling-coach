@@ -69,11 +69,11 @@ func FormatWorkoutZoneDetail(w *storage.WorkoutWithMetrics) string {
 		}
 	}
 
-	if ws != nil {
+	if s := renderWorkStructure(ws); s != "" {
 		if hasZones || hasCadenceDist {
 			b.WriteString("\n")
 		}
-		b.WriteString(renderWorkStructure(ws))
+		b.WriteString(s)
 	}
 
 	if hasPowerTimeline {

@@ -451,7 +451,7 @@ func TestComputeWeekMetrics_NoRides(t *testing.T) {
 
 // TestComputeWeekMetrics_ExcludesIntervalAndVariableRides locks in that the
 // weekly drift figure draws from steady rides only: a hard interval session
-// (has WorkSegments) and a variable ride (high VI) are excluded, so their drift
+// (two work blocks) and a variable ride (high VI) are excluded, so their drift
 // doesn't blend into — and contradict — the per-session number.
 func TestComputeWeekMetrics_ExcludesIntervalAndVariableRides(t *testing.T) {
 	dur, pwr := 60.0, 150.0
@@ -459,7 +459,8 @@ func TestComputeWeekMetrics_ExcludesIntervalAndVariableRides(t *testing.T) {
 	steadyDrift := 2.0
 	intervalDrift := 7.3 // the 2x20 session
 	variableDrift := 9.0
-	ws := `{"segments":[{"kind":"work","start_min":0,"dur_min":20}],"pauses":[{"start_min":20,"dur_min":5}]}`
+	ws := `{"segments":[{"kind":"work","start_min":0,"dur_min":20},` +
+		`{"kind":"work","start_min":25,"dur_min":20}],"pauses":[{"start_min":20,"dur_min":5}]}`
 
 	input := &reporting.ReportInput{
 		Type:      storage.ReportTypeWeeklyReport,
@@ -471,7 +472,7 @@ func TestComputeWeekMetrics_ExcludesIntervalAndVariableRides(t *testing.T) {
 				DurationMin: &dur, AvgPower: &pwr,
 				HRDriftPct: &steadyDrift, VariabilityIndex: &steadyVI,
 			},
-			{ // 2x20 interval session — excluded via WorkSegments despite low VI
+			{ // 2x20 interval session — excluded via its two work blocks despite low VI
 				Date: time.Date(2026, 6, 2, 0, 0, 0, 0, time.UTC),
 				DurationMin: &dur, AvgPower: &pwr,
 				HRDriftPct: &intervalDrift, VariabilityIndex: &steadyVI,
@@ -500,7 +501,8 @@ func TestComputeWeekMetrics_NoSteadyRidesHasNoDrift(t *testing.T) {
 	dur, pwr := 60.0, 150.0
 	vi := 1.0
 	drift := 7.3
-	ws := `{"segments":[],"pauses":[{"start_min":20,"dur_min":5}]}`
+	ws := `{"segments":[{"kind":"work","start_min":0,"dur_min":20},` +
+		`{"kind":"work","start_min":25,"dur_min":20}],"pauses":[{"start_min":20,"dur_min":5}]}`
 	input := &reporting.ReportInput{
 		Type:      storage.ReportTypeWeeklyReport,
 		WeekStart: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
@@ -556,5 +558,34 @@ func TestFindSection_NotFound(t *testing.T) {
 	_, _, found := reporting.FindSection("## Other\n\ncontent\n", "## Missing")
 	if found {
 		t.Error("expected not found for missing section")
+	}
+}
+
+// TestComputeWeekMetrics_PausesOnlyStructureStillCountsAsSteady covers the
+// unstructured-ride case: a terrain-driven ride whose power never settles emits
+// a structure carrying only its timer breaks, no work blocks. Its drift is
+// precisely the kind the weekly average wants, so the mere presence of a
+// structure must not exclude it.
+func TestComputeWeekMetrics_PausesOnlyStructureStillCountsAsSteady(t *testing.T) {
+	dur, pwr := 180.0, 150.0
+	vi := 1.05
+	drift := 3.0
+	ws := `{"pauses":[{"start_min":74.7,"dur_min":10.9}]}`
+	input := &reporting.ReportInput{
+		Type:      storage.ReportTypeWeeklyReport,
+		WeekStart: time.Date(2026, 8, 10, 0, 0, 0, 0, time.UTC),
+		WeekEnd:   time.Date(2026, 8, 16, 0, 0, 0, 0, time.UTC),
+		Rides: []reporting.RideSummary{{
+			Date:        time.Date(2026, 8, 13, 0, 0, 0, 0, time.UTC),
+			DurationMin: &dur, AvgPower: &pwr,
+			HRDriftPct: &drift, VariabilityIndex: &vi, WorkSegments: &ws,
+		}},
+	}
+	wm := reporting.ComputeWeekMetrics(input)
+	if !wm.HasDrift {
+		t.Fatal("HasDrift = false; a pauses-only structure must not exclude the ride")
+	}
+	if wm.AvgDrift != drift {
+		t.Errorf("AvgDrift = %.1f, want %.1f", wm.AvgDrift, drift)
 	}
 }

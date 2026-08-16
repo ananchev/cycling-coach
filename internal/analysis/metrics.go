@@ -670,7 +670,26 @@ const (
 	// segment's running mean before it counts as a new step.
 	effortTolFrac = 0.08
 	effortTolMinW = 15.0
+	// structureMaxCV is the ceiling on within-segment power variation (the
+	// duration-weighted coefficient of variation of raw power inside each
+	// segment) for a ride to count as deliberately structured.
+	//
+	// A held target — ERG, or disciplined steady-state — sits almost still
+	// inside a block; terrain-driven riding never does, even where its rolling
+	// mean happens to plateau. Measured across the ride archive the two
+	// populations do not overlap: indoor sessions span CV 0.004–0.073, outdoor
+	// rides 0.307–0.651. 0.15 sits in the empty gap with ~2x headroom either
+	// side. (Variability Index cannot do this job — indoor reaches 1.161 while
+	// outdoor drops to 1.051, so the populations overlap.)
+	structureMaxCV = 0.15
 )
+
+// labelledBlock is one stretch of a ride resolved to real records, tagged with
+// the role it played in the session.
+type labelledBlock struct {
+	kind string
+	recs []fitpkg.Record
+}
 
 // effortSeg is one contiguous run of roughly constant power, expressed as a
 // half-open index range into a smoothed power series.
@@ -787,6 +806,35 @@ func buildWorkStructure(records []fitpkg.Record, pauses []fitpkg.PauseInterval) 
 
 	sigPauses := significantPauses(pauses)
 
+	var pw []PauseWindow
+	for _, p := range sigPauses {
+		if p.Start.Before(startRef) {
+			continue
+		}
+		pw = append(pw, PauseWindow{
+			StartMin: round1(p.Start.Sub(startRef).Minutes()),
+			DurMin:   round1(p.Duration().Minutes()),
+		})
+	}
+
+	// A ride only has *structure* if its power actually sits still between
+	// steps. When power wanders continuously — terrain, wind, traffic — the
+	// segmenter is slicing a continuum, so both the boundaries and any
+	// warm-up/work/recovery labels would be inventions. Report the breaks (they
+	// are real) and nothing else, and measure drift the classic whole-ride way,
+	// which is exactly what a long steady ride wants.
+	if segmentFlatness(valid, segs) > structureMaxCV {
+		hrDriftPct, decouplingPct = computeDecoupling(records)
+		if len(pw) == 0 {
+			return hrDriftPct, decouplingPct, ""
+		}
+		b, err := json.Marshal(WorkStructure{Pauses: pw})
+		if err != nil {
+			return hrDriftPct, decouplingPct, ""
+		}
+		return hrDriftPct, decouplingPct, string(b)
+	}
+
 	firstWork, lastWork := -1, -1
 	for i, s := range segs {
 		if s.work {
@@ -799,11 +847,7 @@ func buildWorkStructure(records []fitpkg.Record, pauses []fitpkg.PauseInterval) 
 
 	// Resolve each index range back to real records, splitting work efforts at
 	// any significant break that falls inside one.
-	type labelled struct {
-		kind string
-		recs []fitpkg.Record
-	}
-	var blocks []labelled
+	var blocks []labelledBlock
 	for i, s := range segs {
 		from := valid[s.startIdx].Timestamp
 		to := valid[s.endIdx-1].Timestamp.Add(time.Second)
@@ -814,20 +858,22 @@ func buildWorkStructure(records []fitpkg.Record, pauses []fitpkg.PauseInterval) 
 		if !s.work {
 			switch {
 			case firstWork == -1 || i < firstWork:
-				blocks = append(blocks, labelled{"warmup", recs})
+				blocks = append(blocks, labelledBlock{"warmup", recs})
 			case i > lastWork:
-				blocks = append(blocks, labelled{"cooldown", recs})
+				blocks = append(blocks, labelledBlock{"cooldown", recs})
 			default:
-				blocks = append(blocks, labelled{"recovery", recs})
+				blocks = append(blocks, labelledBlock{"recovery", recs})
 			}
 			continue
 		}
 		for _, part := range splitByPauses(recs, sigPauses) {
 			if len(part) > 0 {
-				blocks = append(blocks, labelled{"work", part})
+				blocks = append(blocks, labelledBlock{"work", part})
 			}
 		}
 	}
+
+	blocks = mergeAdjacentSameKind(blocks)
 
 	// Headline drift covers the work efforts only. Including the warm-up,
 	// recoveries or cool-down would register their intensity steps as "drift".
@@ -853,17 +899,6 @@ func buildWorkStructure(records []fitpkg.Record, pauses []fitpkg.PauseInterval) 
 			workRaw = append(workRaw, b.recs)
 		}
 		allSegs = append(allSegs, seg)
-	}
-
-	var pw []PauseWindow
-	for _, p := range sigPauses {
-		if p.Start.Before(startRef) {
-			continue
-		}
-		pw = append(pw, PauseWindow{
-			StartMin: round1(p.Start.Sub(startRef).Minutes()),
-			DurMin:   round1(p.Duration().Minutes()),
-		})
 	}
 
 	// Only persist structure when there is something a steady ride wouldn't have.
@@ -916,6 +951,54 @@ func smoothSeries(v []float64, window int) []float64 {
 			sum += v[j]
 		}
 		out[i] = sum / float64(hi-lo)
+	}
+	return out
+}
+
+// segmentFlatness measures how still power sits *inside* the segments the
+// effort segmenter produced: the duration-weighted mean coefficient of
+// variation (SD/mean) of raw — not smoothed — power within each segment.
+// Near zero means the rider was holding targets; a large value means the
+// segmenter cut a continuously varying stream at arbitrary points.
+func segmentFlatness(valid []fitpkg.Record, segs []effortSeg) float64 {
+	var weighted, total float64
+	for _, s := range segs {
+		seg := valid[s.startIdx:s.endIdx]
+		var sum, n float64
+		for _, r := range seg {
+			sum += float64(r.Power)
+			n++
+		}
+		if n < 30 || sum == 0 {
+			continue
+		}
+		mean := sum / n
+		var ss float64
+		for _, r := range seg {
+			d := float64(r.Power) - mean
+			ss += d * d
+		}
+		weighted += (math.Sqrt(ss/n) / mean) * n
+		total += n
+	}
+	if total == 0 {
+		return 0
+	}
+	return weighted / total
+}
+
+// mergeAdjacentSameKind collapses consecutive non-work blocks sharing a label,
+// so a warm-up ridden as a ramp reads as one warm-up rather than three. Work
+// blocks are never merged — consecutive ones are distinct reps, whether they
+// were separated by a break or by a change of target.
+func mergeAdjacentSameKind(blocks []labelledBlock) []labelledBlock {
+	out := make([]labelledBlock, 0, len(blocks))
+	for _, b := range blocks {
+		if n := len(out); n > 0 && b.kind != "work" && out[n-1].kind == b.kind {
+			out[n-1].recs = append(out[n-1].recs, b.recs...)
+			continue
+		}
+		out = append(out, b)
 	}
 	return out
 }

@@ -136,7 +136,10 @@ the ride's own power steps rather than at timer stops, so an indoor ERG session
 ridden without ever stopping still resolves into its reps; a `recovery` is an easy
 stretch ridden *between* efforts, as opposed to a `pause`, where the timer stopped.
 `rep_to_rep_drift` appears only when the first and last work blocks were ridden at
-comparable power. The key is **omitted** for plain steady rides. Top-level
+comparable power. The key is **omitted** for plain steady rides. For a
+variable-power ride (terrain-driven, where power never settles onto held targets)
+`segments` is empty and only `pauses` is reported — no blocks are labelled, since
+the segment boundaries would be arbitrary. Top-level
 `hr_drift_pct` covers the work efforts only (warm-up, recoveries and cool-down
 excluded).
 
