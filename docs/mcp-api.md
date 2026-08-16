@@ -127,13 +127,18 @@ endpoint.
 Includes power/HR zone percentages, cadence bands, formatted zone-detail markdown,
 and linked notes. All zone fields are `null` when `processed = false`.
 
-For interval/rest sessions the response also carries `work_structure` (forwarded
-verbatim from `ride_metrics.work_segments`): warm-up/work/cool-down `segments`
-(work blocks carry `avg_power`, `avg_hr`, within-block `drift_pct`), timer-stop
-`pauses` (minutes from start), and `rep_to_rep_drift` (avg-HR drift first→last
-work block, present with ≥2 blocks). The key is **omitted** for plain steady
-rides. Top-level `hr_drift_pct` is the trimmed effort-window figure (warm-up/
-cool-down excluded, not computed across breaks).
+For structured sessions the response also carries `work_structure` (forwarded
+verbatim from `ride_metrics.work_segments`): `warmup`/`work`/`recovery`/`cooldown`
+`segments`, each with `avg_power` and `avg_cadence` (work and recovery blocks also
+carry `avg_hr`; work blocks add within-block `drift_pct`), timer-stop `pauses`
+(minutes from start, only stops ≥ 60s), and `rep_to_rep_drift`. Blocks are cut at
+the ride's own power steps rather than at timer stops, so an indoor ERG session
+ridden without ever stopping still resolves into its reps; a `recovery` is an easy
+stretch ridden *between* efforts, as opposed to a `pause`, where the timer stopped.
+`rep_to_rep_drift` appears only when the first and last work blocks were ridden at
+comparable power. The key is **omitted** for plain steady rides. Top-level
+`hr_drift_pct` covers the work efforts only (warm-up, recoveries and cool-down
+excluded).
 
 **Response 404:** `{ "error": "not found" }`
 

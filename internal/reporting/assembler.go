@@ -225,7 +225,7 @@ func renderRidesBlock(input *ReportInput) string {
 		)
 	}
 	b.WriteString("\nVI (Variability Index) = NP/AvgPower. VI ≥1.15 signals intermittent/stop-go riding — use power zone percentages as the primary effort signal for those rides rather than the zone timeline.\n")
-	b.WriteString("Drift% is Pa:HR decoupling over the working effort only (warm-up/cool-down trimmed, computed within work blocks, not across timer breaks). Where a \"Session structure\" block appears below, it — together with any athlete note describing how the session was actually ridden (intervals, breaks, deliberate power changes, how it felt) — is the authoritative account of the session; prefer it over inferring structure from the fused zone percentages.\n")
+	b.WriteString("Drift% is Pa:HR decoupling measured across the work efforts only — warm-up, between-rep recoveries and cool-down are excluded, so it reflects cardiac drift at effort rather than the HR step between intensities. Where a \"Session structure\" block appears below, its blocks are cut at the ride's own power steps (not at timer breaks), so the reps and recoveries it lists are the session as actually ridden; read it together with any athlete note describing how the session felt, and prefer both over inferring structure from the fused zone percentages.\n")
 	b.WriteString("\n")
 
 	for _, r := range input.Rides {
@@ -255,10 +255,9 @@ func renderRidesBlock(input *ReportInput) string {
 			}
 		}
 		if hasCadenceDist {
-			b.WriteString("Cadence:     ")
-			fmt.Fprintf(&b, "<70=%.0f%% 70-85=%.0f%% 85-100=%.0f%% 100+=%.0f%%",
-				derefFloat(r.CadLT70Pct), derefFloat(r.Cad70To85Pct), derefFloat(r.Cad85To100Pct), derefFloat(r.CadGE100Pct))
-			b.WriteString("\n")
+			if line := formatCadenceBands(r.CadLT70Pct, r.Cad70To85Pct, r.Cad85To100Pct, r.CadGE100Pct); line != "" {
+				b.WriteString("Cadence:     " + line + "\n")
+			}
 		}
 
 		var pauses []pauseWindowView
@@ -322,27 +321,31 @@ func sameCalendarDay(a, b time.Time) bool {
 	return ay == by && am == bm && ad == bd
 }
 
-// renderWorkStructure prints the per-block breakdown of an interval/rest session
-// (warm-up, each work effort with its avg power/HR, the breaks between them, and
-// cool-down) plus rep-to-rep HR drift — the structure that the fused zone
+// renderWorkStructure prints the per-block breakdown of a structured session —
+// warm-up, each work effort with its avg power/HR/cadence, the recoveries and
+// breaks between them, and cool-down — plus rep-to-rep HR drift. Blocks are cut
+// at the ride's own power steps, so this is the structure the fused zone
 // percentages alone cannot convey.
 func renderWorkStructure(ws *workStructureView) string {
 	if ws == nil || len(ws.Segments) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("Session structure (timer split into work blocks at breaks):\n")
+	b.WriteString("Session structure (segmented at the ride's own power steps):\n")
 	work := 0
 	for _, s := range ws.Segments {
 		span := fmt.Sprintf("%s–%s (%.0f min)", formatClock(s.StartMin), formatClock(s.StartMin+s.DurMin), s.DurMin)
+		cad := cadenceSuffix(s.AvgCadence)
 		switch s.Kind {
 		case "warmup":
-			fmt.Fprintf(&b, "- Warm-up: %s, %.0fW\n", span, s.AvgPower)
+			fmt.Fprintf(&b, "- Warm-up: %s, %.0fW%s\n", span, s.AvgPower, cad)
 		case "cooldown":
-			fmt.Fprintf(&b, "- Cool-down: %s, %.0fW\n", span, s.AvgPower)
+			fmt.Fprintf(&b, "- Cool-down: %s, %.0fW%s\n", span, s.AvgPower, cad)
+		case "recovery":
+			fmt.Fprintf(&b, "- Recovery (still pedalling): %s, %.0fW, %.0fbpm%s\n", span, s.AvgPower, s.AvgHR, cad)
 		case "work":
 			work++
-			line := fmt.Sprintf("- Block %d: %s, %.0fW, %.0fbpm", work, span, s.AvgPower, s.AvgHR)
+			line := fmt.Sprintf("- Block %d: %s, %.0fW, %.0fbpm%s", work, span, s.AvgPower, s.AvgHR, cad)
 			if s.DriftPct != 0 {
 				line += fmt.Sprintf(" (within-block drift %+.1f%%)", s.DriftPct)
 			}
@@ -353,9 +356,35 @@ func renderWorkStructure(ws *workStructureView) string {
 		fmt.Fprintf(&b, "- Break: %.0f-min stop at %s (no pedalling)\n", p.DurMin, formatClock(p.StartMin))
 	}
 	if ws.RepToRepDrift != nil {
-		fmt.Fprintf(&b, "Rep-to-rep HR drift (first work block → last, at equal effort): %+.1f%%\n", *ws.RepToRepDrift)
+		fmt.Fprintf(&b, "Rep-to-rep HR drift (first work block → last, at matched power): %+.1f%%\n", *ws.RepToRepDrift)
 	}
 	return b.String()
+}
+
+// cadenceSuffix renders ", NNrpm" for blocks that carry cadence, and nothing
+// for those that don't.
+func cadenceSuffix(rpm float64) string {
+	if rpm <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(", %.0frpm", rpm)
+}
+
+// formatCadenceBands renders the whole-ride cadence distribution, omitting
+// empty bands: a rider whose entire range sits in the bottom two bands gains
+// nothing from two trailing "0%" entries on every single ride.
+func formatCadenceBands(lt70, mid, high, top *float64) string {
+	bands := []struct {
+		label string
+		pct   *float64
+	}{{"<70", lt70}, {"70-85", mid}, {"85-100", high}, {"100+", top}}
+	var parts []string
+	for _, x := range bands {
+		if x.pct != nil && *x.pct >= 0.5 {
+			parts = append(parts, fmt.Sprintf("%s=%.0f%%", x.label, *x.pct))
+		}
+	}
+	return strings.Join(parts, " ")
 }
 
 func renderBodyMetricsBlock(input *ReportInput) string {
@@ -539,12 +568,13 @@ type pauseWindowView struct {
 }
 
 type workSegmentView struct {
-	Kind     string  `json:"kind"`
-	StartMin float64 `json:"start_min"`
-	DurMin   float64 `json:"dur_min"`
-	AvgPower float64 `json:"avg_power"`
-	AvgHR    float64 `json:"avg_hr"`
-	DriftPct float64 `json:"drift_pct"`
+	Kind       string  `json:"kind"`
+	StartMin   float64 `json:"start_min"`
+	DurMin     float64 `json:"dur_min"`
+	AvgPower   float64 `json:"avg_power"`
+	AvgHR      float64 `json:"avg_hr"`
+	AvgCadence float64 `json:"avg_cadence"`
+	DriftPct   float64 `json:"drift_pct"`
 }
 
 type workStructureView struct {

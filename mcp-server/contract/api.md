@@ -184,8 +184,9 @@ cadence bands, formatted zone-detail markdown, and linked notes.
   "zone_detail_markdown": <string|null>,
   "work_structure": {
     "segments": [
-      { "kind": "warmup|work|cooldown", "start_min": <float>, "dur_min": <float>,
-        "avg_power": <float?>, "avg_hr": <float?>, "drift_pct": <float?> }
+      { "kind": "warmup|work|recovery|cooldown", "start_min": <float>, "dur_min": <float>,
+        "avg_power": <float?>, "avg_hr": <float?>, "avg_cadence": <float?>,
+        "drift_pct": <float?> }
     ],
     "pauses": [ { "start_min": <float>, "dur_min": <float> } ],
     "rep_to_rep_drift": <float?>
@@ -198,7 +199,7 @@ cadence bands, formatted zone-detail markdown, and linked notes.
 Notes:
 - `power_zones`, `hr_zones`, `cadence_bands`: all inner fields null when `processed = false`.
 - `zone_detail_markdown`: output of `reporting.FormatWorkoutZoneDetail` — null when no zone data.
-- `work_structure`: interval/rest breakdown forwarded verbatim from `ride_metrics.work_segments`. **Omitted entirely** (key absent) for plain steady rides with no structure. `segments` lists warm-up/work/cool-down blocks (work blocks carry `avg_power`/`avg_hr` and within-block `drift_pct`); `pauses` are timer-stop breaks in minutes from ride start; `rep_to_rep_drift` is the avg-HR drift from the first work block to the last at equal effort (present only with ≥2 work blocks). `hr_drift_pct` at the top level is the trimmed effort-window figure (warm-up/cool-down excluded, not computed across breaks).
+- `work_structure`: structured-session breakdown forwarded verbatim from `ride_metrics.work_segments`. **Omitted entirely** (key absent) for plain steady rides with no structure. Blocks are cut at the ride’s own power steps, not at timer stops, so an indoor ERG session ridden without ever stopping still resolves into its reps. `segments` lists `warmup`/`work`/`recovery`/`cooldown` blocks, each carrying `avg_power`, `avg_cadence` and (except warm-up/cool-down) `avg_hr`; work blocks also carry within-block `drift_pct`. A `recovery` is an easy stretch *ridden between efforts* — pedalling continues — as distinct from `pauses`, which are timer stops (only those ≥ 60s; shorter blips are ignored so they cannot split a rep). `rep_to_rep_drift` is the avg-HR drift from the first work block to the last, and is **present only when those two blocks were ridden at comparable power** — omitted otherwise, since across different intensities the HR difference is an intensity step rather than drift. `hr_drift_pct` at the top level covers the work efforts only (warm-up, recoveries and cool-down excluded).
 - `ride_notes`: `type='ride'` notes linked to this workout, concatenated with ` | `.
 - `general_notes`: `type='note'` notes linked to this workout, concatenated with ` | `.
 

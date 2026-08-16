@@ -396,7 +396,7 @@ func TestBuildPrompt_IntervalSessionStructure(t *testing.T) {
 	prompt := reporting.BuildPrompt(input)
 
 	for _, want := range []string{
-		"Session structure (timer split",
+		"Session structure (segmented at",
 		"Block 1",
 		"Block 2",
 		"break (no pedalling)",       // break injected into the timeline
@@ -434,7 +434,7 @@ func TestBuildPrompt_SteadyRideNoStructureBlock(t *testing.T) {
 		}},
 	}
 	prompt := reporting.BuildPrompt(input)
-	if strings.Contains(prompt, "Session structure (timer split") {
+	if strings.Contains(prompt, "Session structure (segmented at") {
 		t.Errorf("steady ride should not render a Session structure block")
 	}
 	if strings.Contains(prompt, "break (no pedalling)") {

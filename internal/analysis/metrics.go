@@ -104,20 +104,12 @@ func ComputeZoneTimeline(records []fitpkg.Record, z ZoneConfig, minSegmentSec in
 	// Determine the zone for each record, optionally via a centred rolling average.
 	zoneFor := make([]int, len(valid))
 	if smoothingWindowSec > 0 {
-		half := smoothingWindowSec / 2
-		for i := range valid {
-			lo, hi := i-half, i+half+1
-			if lo < 0 {
-				lo = 0
-			}
-			if hi > len(valid) {
-				hi = len(valid)
-			}
-			var sum float64
-			for j := lo; j < hi; j++ {
-				sum += valid[j].pwr
-			}
-			zoneFor[i] = pwrZoneIndex(int(sum/float64(hi-lo)), z) + 1
+		powers := make([]float64, len(valid))
+		for i, v := range valid {
+			powers[i] = v.pwr
+		}
+		for i, p := range smoothSeries(powers, smoothingWindowSec) {
+			zoneFor[i] = pwrZoneIndex(int(p), z) + 1
 		}
 	} else {
 		for i, r := range valid {
@@ -318,15 +310,17 @@ type ComputedMetrics struct {
 	WorkSegments                                         string  // JSON WorkStructure; "" when the ride has no interval/rest structure
 }
 
-// WorkSegment is one labelled block of a ride — warm-up, a work effort, or
-// cool-down. Rests/timer-pauses are carried separately in WorkStructure.Pauses.
+// WorkSegment is one labelled block of a ride — warm-up, a work effort, a
+// recovery ridden between efforts, or cool-down. Timer stops are carried
+// separately in WorkStructure.Pauses; a "recovery" is pedalled, not stopped.
 type WorkSegment struct {
-	Kind     string  `json:"kind"`                // "warmup" | "work" | "cooldown"
-	StartMin float64 `json:"start_min"`           // minutes from ride start
-	DurMin   float64 `json:"dur_min"`             // wall-clock duration (spans any pause inside it)
-	AvgPower float64 `json:"avg_power,omitempty"`
-	AvgHR    float64 `json:"avg_hr,omitempty"`
-	DriftPct float64 `json:"drift_pct,omitempty"` // within-block Pa:HR decoupling (work blocks only)
+	Kind       string  `json:"kind"`      // "warmup" | "work" | "recovery" | "cooldown"
+	StartMin   float64 `json:"start_min"` // minutes from ride start
+	DurMin     float64 `json:"dur_min"`   // wall-clock duration (spans any pause inside it)
+	AvgPower   float64 `json:"avg_power,omitempty"`
+	AvgHR      float64 `json:"avg_hr,omitempty"`
+	AvgCadence float64 `json:"avg_cadence,omitempty"` // per-block cadence; a whole-ride mean hides rep-to-rep fade
+	DriftPct   float64 `json:"drift_pct,omitempty"`   // within-block Pa:HR decoupling (work blocks only)
 }
 
 // PauseWindow is a timer-stop break expressed in minutes from ride start, so the
@@ -487,7 +481,7 @@ func Compute(p *fitpkg.ParsedFIT, z ZoneConfig) ComputedMetrics {
 	// HR Drift / Pa:HR Decoupling — computed over the working effort only
 	// (warm-up/cool-down trimmed, split at timer pauses) rather than the raw
 	// whole-file half-split, and accompanied by the per-block structure.
-	m.HRDriftPct, m.DecouplingPct, m.WorkSegments = buildWorkStructure(p.Records, p.Session.Pauses, z)
+	m.HRDriftPct, m.DecouplingPct, m.WorkSegments = buildWorkStructure(p.Records, p.Session.Pauses)
 
 	// Power/HR zone timelines.
 	m.ZoneTimeline = ZoneTimelineJSON(p.Records, z)
@@ -604,22 +598,20 @@ func computeDecoupling(records []fitpkg.Record) (hrDriftPct, decouplingPct float
 	first := records[:mid]
 	second := records[mid:]
 
-	ef1 := halfEF(first)
-	ef2 := halfEF(second)
+	ef1, ef2 := halfEF(first), halfEF(second)
+	hr1, hr2 := halfAvgHR(first), halfAvgHR(second)
 
-	if ef1 == 0 {
+	// Both halves need power *and* HR for these to mean anything. A strap that
+	// drops out part-way through otherwise reads as a spectacular -100% drift
+	// (and +100% decoupling) rather than "not measurable".
+	if ef1 == 0 || ef2 == 0 || hr1 == 0 || hr2 == 0 {
 		return 0, 0
 	}
 
 	// Pa:HR decoupling: how much EF changed across the ride.
 	dec := (ef1 - ef2) / ef1 * 100
-
-	// HR drift: change in avg HR between halves relative to overall avg HR.
-	hr1 := halfAvgHR(first)
-	hr2 := halfAvgHR(second)
-	if hr1 > 0 {
-		hrDriftPct = (hr2 - hr1) / hr1 * 100
-	}
+	// HR drift: change in avg HR between halves relative to the first half.
+	hrDriftPct = (hr2 - hr1) / hr1 * 100
 
 	return hrDriftPct, dec
 }
@@ -656,66 +648,215 @@ func halfAvgHR(records []fitpkg.Record) float64 {
 }
 
 const (
-	// warmCoolMinSec is the minimum leading/trailing low-power (Z1) run that
-	// counts as a warm-up or cool-down to be trimmed from the drift window.
-	// Shorter easy starts/finishes are left inside the effort.
-	warmCoolMinSec = 120
-	// driftSmoothingSec is the centred window used to classify warm-up/cool-down
-	// power; matches the zone-timeline smoothing so the boundaries line up.
+	// driftSmoothingSec is the centred window used to smooth power before
+	// structural segmentation; matches the zone-timeline smoothing so the
+	// two renderings of a ride agree on where the steps are.
 	driftSmoothingSec = 30
+	// structureMinSegSec is the shortest run of steady power that can stand as
+	// its own structural segment. Shorter excursions merge into a neighbour, so
+	// a few seconds of soft-pedalling mid-rep does not split the rep.
+	structureMinSegSec = 60
+	// structureMinPauseSec is the shortest timer stop treated as a real break.
+	// Sub-minute stops (a dropped connection, a moment freewheeling) must not
+	// cut a rep in two, nor fragment the zone timeline around them.
+	structureMinPauseSec = 60
+	// workFloorFrac is the fraction of a ride's peak sustained power at or above
+	// which a segment counts as work rather than warm-up/recovery/cool-down.
+	// Deliberately relative, not zone-based: ERG targets frequently sit within a
+	// few watts of a zone edge, so absolute zones would split identical reps and
+	// misread a lead-in as work whenever it lands just over a boundary.
+	workFloorFrac = 0.85
+	// effortTolFrac / effortTolMinW bound how far power may wander from a
+	// segment's running mean before it counts as a new step.
+	effortTolFrac = 0.08
+	effortTolMinW = 15.0
 )
 
-// buildWorkStructure splits the (already pause-filtered) record stream into
-// warm-up, work blocks (divided at timer pauses), and cool-down. It returns the
-// headline Pa:HR drift/decoupling computed over the working effort only (no
-// warm-up/cool-down), plus a JSON WorkStructure string for persistence. The
-// JSON is empty for rides with no real structure (one steady block, no pauses),
-// in which case the headline matches the old whole-stream split exactly.
-func buildWorkStructure(records []fitpkg.Record, pauses []fitpkg.PauseInterval, z ZoneConfig) (hrDriftPct, decouplingPct float64, structJSON string) {
+// effortSeg is one contiguous run of roughly constant power, expressed as a
+// half-open index range into a smoothed power series.
+type effortSeg struct {
+	startIdx, endIdx int
+	mean             float64
+	work             bool
+}
+
+func (s effortSeg) len() int { return s.endIdx - s.startIdx }
+
+// effortTol returns the half-width of the band around mean within which power
+// is still considered the same effort level.
+func effortTol(mean float64) float64 {
+	if t := mean * effortTolFrac; t > effortTolMinW {
+		return t
+	}
+	return effortTolMinW
+}
+
+// segmentByEffort splits a smoothed power series into contiguous runs of
+// roughly constant power, then merges away runs too short to be structural.
+// It is deliberately zone-agnostic — boundaries come from the ride's own power
+// steps, so a rep that straddles a zone edge stays one block.
+func segmentByEffort(pwr []float64, minSegLen int) []effortSeg {
+	if len(pwr) == 0 {
+		return nil
+	}
+
+	// Grow runs greedily: a sample joins the current run while it stays within
+	// tolerance of that run's mean so far.
+	var segs []effortSeg
+	cur := effortSeg{startIdx: 0, endIdx: 1, mean: pwr[0]}
+	sum := pwr[0]
+	for i := 1; i < len(pwr); i++ {
+		if math.Abs(pwr[i]-cur.mean) <= effortTol(cur.mean) {
+			sum += pwr[i]
+			cur.endIdx = i + 1
+			cur.mean = sum / float64(cur.len())
+			continue
+		}
+		segs = append(segs, cur)
+		cur = effortSeg{startIdx: i, endIdx: i + 1, mean: pwr[i]}
+		sum = pwr[i]
+	}
+	segs = append(segs, cur)
+
+	// Collapse sub-minimum runs and neighbours that ended up at the same level.
+	// Each pass strictly shortens the slice, so this terminates.
+	for changed := true; changed; {
+		changed = false
+		merged := make([]effortSeg, 0, len(segs))
+		for _, s := range segs {
+			if len(merged) > 0 {
+				prev := &merged[len(merged)-1]
+				sameLevel := math.Abs(prev.mean-s.mean) <= effortTol(math.Max(prev.mean, s.mean))
+				if s.len() < minSegLen || prev.len() < minSegLen || sameLevel {
+					n1, n2 := float64(prev.len()), float64(s.len())
+					prev.mean = (prev.mean*n1 + s.mean*n2) / (n1 + n2)
+					prev.endIdx = s.endIdx
+					changed = true
+					continue
+				}
+			}
+			merged = append(merged, s)
+		}
+		segs = merged
+	}
+
+	// Mark the work segments: those at or above workFloorFrac of the ride's
+	// peak sustained level.
+	var peak float64
+	for _, s := range segs {
+		if s.mean > peak {
+			peak = s.mean
+		}
+	}
+	floor := peak * workFloorFrac
+	for i := range segs {
+		segs[i].work = segs[i].mean >= floor
+	}
+	return segs
+}
+
+// buildWorkStructure labels a ride's structure — warm-up, each work effort, the
+// recoveries between them, and cool-down — from the ride's own power steps
+// rather than from timer pauses, so a session ridden without ever stopping
+// (any indoor ERG workout) still resolves into its reps. It returns the
+// headline Pa:HR drift/decoupling computed over the work efforts only, plus a
+// JSON WorkStructure string for persistence. The JSON is empty for rides with
+// no real structure (a single work block, no significant break), in which case
+// the headline matches the plain whole-effort split.
+func buildWorkStructure(records []fitpkg.Record, pauses []fitpkg.PauseInterval) (hrDriftPct, decouplingPct float64, structJSON string) {
 	startRef, ok := firstValidPowerTime(records)
 	if !ok {
-		// No power data — can't trim or split; fall back to whole-stream split.
+		// No power data — can't segment; fall back to the whole-stream split.
 		h, d := computeDecoupling(records)
 		return h, d, ""
 	}
 
-	start, end, hasWarm, hasCool := effortWindow(records, z)
-
-	effort := make([]fitpkg.Record, 0, len(records))
+	valid := make([]fitpkg.Record, 0, len(records))
+	powers := make([]float64, 0, len(records))
 	for _, r := range records {
-		if !r.Timestamp.Before(start) && !r.Timestamp.After(end) {
-			effort = append(effort, r)
+		if r.ValidPower() {
+			valid = append(valid, r)
+			powers = append(powers, float64(r.Power))
 		}
 	}
-	hrDriftPct, decouplingPct = computeDecoupling(effort)
-
-	var segs []WorkSegment
-	if hasWarm {
-		wu := recordsInRange(records, records[0].Timestamp, start, false)
-		segs = append(segs, makeWorkSegment("warmup", wu, startRef))
+	segs := segmentByEffort(smoothSeries(powers, driftSmoothingSec), structureMinSegSec)
+	if len(segs) == 0 {
+		h, d := computeDecoupling(records)
+		return h, d, ""
 	}
 
-	blocks := splitByPauses(effort, pauses)
-	var workSegs []WorkSegment
-	for _, b := range blocks {
-		if len(b) == 0 {
+	sigPauses := significantPauses(pauses)
+
+	firstWork, lastWork := -1, -1
+	for i, s := range segs {
+		if s.work {
+			if firstWork == -1 {
+				firstWork = i
+			}
+			lastWork = i
+		}
+	}
+
+	// Resolve each index range back to real records, splitting work efforts at
+	// any significant break that falls inside one.
+	type labelled struct {
+		kind string
+		recs []fitpkg.Record
+	}
+	var blocks []labelled
+	for i, s := range segs {
+		from := valid[s.startIdx].Timestamp
+		to := valid[s.endIdx-1].Timestamp.Add(time.Second)
+		recs := recordsInRange(records, from, to, false)
+		if len(recs) == 0 {
 			continue
 		}
-		s := makeWorkSegment("work", b, startRef)
-		if h, _ := computeDecoupling(b); h != 0 {
-			s.DriftPct = round1(h)
+		if !s.work {
+			switch {
+			case firstWork == -1 || i < firstWork:
+				blocks = append(blocks, labelled{"warmup", recs})
+			case i > lastWork:
+				blocks = append(blocks, labelled{"cooldown", recs})
+			default:
+				blocks = append(blocks, labelled{"recovery", recs})
+			}
+			continue
 		}
-		workSegs = append(workSegs, s)
+		for _, part := range splitByPauses(recs, sigPauses) {
+			if len(part) > 0 {
+				blocks = append(blocks, labelled{"work", part})
+			}
+		}
 	}
-	segs = append(segs, workSegs...)
 
-	if hasCool {
-		cd := recordsInRange(records, end, records[len(records)-1].Timestamp.Add(time.Second), true)
-		segs = append(segs, makeWorkSegment("cooldown", cd, startRef))
+	// Headline drift covers the work efforts only. Including the warm-up,
+	// recoveries or cool-down would register their intensity steps as "drift".
+	var workRecs []fitpkg.Record
+	for _, b := range blocks {
+		if b.kind == "work" {
+			workRecs = append(workRecs, b.recs...)
+		}
+	}
+	if len(workRecs) == 0 {
+		workRecs = records
+	}
+	hrDriftPct, decouplingPct = computeDecoupling(workRecs)
+
+	var allSegs []WorkSegment
+	var workRaw [][]fitpkg.Record
+	for _, b := range blocks {
+		seg := makeWorkSegment(b.kind, b.recs, startRef)
+		if b.kind == "work" {
+			if h, _ := computeDecoupling(b.recs); h != 0 {
+				seg.DriftPct = round1(h)
+			}
+			workRaw = append(workRaw, b.recs)
+		}
+		allSegs = append(allSegs, seg)
 	}
 
 	var pw []PauseWindow
-	for _, p := range pauses {
+	for _, p := range sigPauses {
 		if p.Start.Before(startRef) {
 			continue
 		}
@@ -726,15 +867,23 @@ func buildWorkStructure(records []fitpkg.Record, pauses []fitpkg.PauseInterval, 
 	}
 
 	// Only persist structure when there is something a steady ride wouldn't have.
-	if len(workSegs) <= 1 && len(pw) == 0 {
+	if len(workRaw) <= 1 && len(pw) == 0 {
 		return hrDriftPct, decouplingPct, ""
 	}
 
-	ws := WorkStructure{Segments: segs, Pauses: pw}
-	if len(workSegs) >= 2 {
-		h0, hN := workSegs[0].AvgHR, workSegs[len(workSegs)-1].AvgHR
-		if h0 > 0 {
-			rr := round1((hN - h0) / h0 * 100)
+	ws := WorkStructure{Segments: allSegs, Pauses: pw}
+	// Rep-to-rep drift is only meaningful when the reps were ridden at
+	// comparable power; across different intensities the HR difference is an
+	// intensity step, not drift, so leave it out rather than mislabel it.
+	// Computed from the raw records, not the rounded segment values, so a
+	// sub-bpm rounding step can't show up as half a percent of "drift".
+	if len(workRaw) >= 2 {
+		firstRecs, lastRecs := workRaw[0], workRaw[len(workRaw)-1]
+		hr0, hrN := halfAvgHR(firstRecs), halfAvgHR(lastRecs)
+		p0, pN := fitpkg.MeanPower(firstRecs), fitpkg.MeanPower(lastRecs)
+		matched := math.Abs(p0-pN) <= effortTol(math.Max(p0, pN))
+		if hr0 > 0 && p0 > 0 && matched {
+			rr := round1((hrN - hr0) / hr0 * 100)
 			ws.RepToRepDrift = &rr
 		}
 	}
@@ -746,64 +895,41 @@ func buildWorkStructure(records []fitpkg.Record, pauses []fitpkg.PauseInterval, 
 	return hrDriftPct, decouplingPct, string(b)
 }
 
-// effortWindow returns the [start,end] timestamps of the working portion of a
-// ride, trimming a leading warm-up and trailing cool-down — the low-power (Z1)
-// runs before the first / after the last sustained Z2+ effort. When the ride
-// never leaves Z1, or a warm-up/cool-down is too short to matter, the
-// corresponding bound stays at the full span and hasWarm/hasCool is false.
-func effortWindow(records []fitpkg.Record, z ZoneConfig) (start, end time.Time, hasWarm, hasCool bool) {
-	type vp struct {
-		ts  time.Time
-		pwr float64
+// smoothSeries returns a centred rolling mean of v over a window of the given
+// width in samples (1 Hz records, so seconds). A window of 0 or 1 is a no-op.
+func smoothSeries(v []float64, window int) []float64 {
+	if window <= 1 || len(v) == 0 {
+		return v
 	}
-	valid := make([]vp, 0, len(records))
-	for _, r := range records {
-		if r.ValidPower() {
-			valid = append(valid, vp{r.Timestamp, float64(r.Power)})
-		}
-	}
-	if len(valid) == 0 {
-		return
-	}
-	start, end = valid[0].ts, valid[len(valid)-1].ts
-
-	half := driftSmoothingSec / 2
-	zoneAt := func(i int) int {
+	half := window / 2
+	out := make([]float64, len(v))
+	for i := range v {
 		lo, hi := i-half, i+half+1
 		if lo < 0 {
 			lo = 0
 		}
-		if hi > len(valid) {
-			hi = len(valid)
+		if hi > len(v) {
+			hi = len(v)
 		}
 		var sum float64
 		for j := lo; j < hi; j++ {
-			sum += valid[j].pwr
+			sum += v[j]
 		}
-		return pwrZoneIndex(int(sum/float64(hi-lo)), z) + 1 // 1..5
+		out[i] = sum / float64(hi-lo)
 	}
+	return out
+}
 
-	firstWork, lastWork := -1, -1
-	for i := range valid {
-		if zoneAt(i) >= 2 {
-			if firstWork == -1 {
-				firstWork = i
-			}
-			lastWork = i
+// significantPauses drops timer stops too short to be a real break, so a
+// momentary dropout cannot cut a rep in two or fragment the zone timeline.
+func significantPauses(pauses []fitpkg.PauseInterval) []fitpkg.PauseInterval {
+	var out []fitpkg.PauseInterval
+	for _, p := range pauses {
+		if p.Duration().Seconds() >= structureMinPauseSec {
+			out = append(out, p)
 		}
 	}
-	if firstWork == -1 {
-		return // whole ride is Z1 — nothing to trim
-	}
-	if valid[firstWork].ts.Sub(valid[0].ts).Seconds() >= warmCoolMinSec {
-		start = valid[firstWork].ts
-		hasWarm = true
-	}
-	if valid[len(valid)-1].ts.Sub(valid[lastWork].ts).Seconds() >= warmCoolMinSec {
-		end = valid[lastWork].ts
-		hasCool = true
-	}
-	return
+	return out
 }
 
 // splitByPauses groups time-ordered records into runs separated by timer pauses.
@@ -866,7 +992,23 @@ func makeWorkSegment(kind string, recs []fitpkg.Record, startRef time.Time) Work
 	s.DurMin = round1(endMin - s.StartMin)
 	s.AvgPower = round0(fitpkg.MeanPower(recs))
 	s.AvgHR = round0(halfAvgHR(recs))
+	s.AvgCadence = round0(meanCadence(recs))
 	return s
+}
+
+// meanCadence averages the valid cadence readings in recs; 0 when none.
+func meanCadence(records []fitpkg.Record) float64 {
+	var sum, n float64
+	for _, r := range records {
+		if r.ValidCadence() {
+			sum += float64(r.Cadence)
+			n++
+		}
+	}
+	if n == 0 {
+		return 0
+	}
+	return sum / n
 }
 
 func firstValidPowerTime(records []fitpkg.Record) (time.Time, bool) {

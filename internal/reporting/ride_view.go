@@ -64,8 +64,9 @@ func FormatWorkoutZoneDetail(w *storage.WorkoutWithMetrics) string {
 		}
 	}
 	if hasCadenceDist {
-		fmt.Fprintf(&b, "Cadence:     <70=%.0f%% 70-85=%.0f%% 85-100=%.0f%% 100+=%.0f%%\n",
-			derefFloat(w.CadLT70Pct), derefFloat(w.Cad70To85Pct), derefFloat(w.Cad85To100Pct), derefFloat(w.CadGE100Pct))
+		if line := formatCadenceBands(w.CadLT70Pct, w.Cad70To85Pct, w.Cad85To100Pct, w.CadGE100Pct); line != "" {
+			b.WriteString("Cadence:     " + line + "\n")
+		}
 	}
 
 	if ws != nil {

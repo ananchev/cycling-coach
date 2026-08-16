@@ -575,11 +575,11 @@ func makeRecordsAt(start time.Time, count int, hr uint8, power uint16) []fitpkg.
 // work blocks + the break, and rep-to-rep drift must reflect the HR rise.
 func TestCompute_WorkStructure_IntervalSession(t *testing.T) {
 	base := time.Date(2026, 6, 2, 16, 0, 0, 0, time.UTC)
-	warm := makeRecordsAt(base, 180, 110, 90)                                 // 3min Z1 warm-up
-	rep1 := makeRecordsAt(base.Add(180*time.Second), 600, 140, 190)           // 10min @190W, HR 140
-	rep2start := base.Add((180 + 600 + 300) * time.Second)                    // after a 5-min pause
-	rep2 := makeRecordsAt(rep2start, 600, 150, 190)                           // 10min @190W, HR 150
-	cool := makeRecordsAt(rep2start.Add(600*time.Second), 180, 120, 90)       // 3min Z1 cool-down
+	warm := makeRecordsAt(base, 180, 110, 90)                           // 3min Z1 warm-up
+	rep1 := makeRecordsAt(base.Add(180*time.Second), 600, 140, 190)     // 10min @190W, HR 140
+	rep2start := base.Add((180 + 600 + 300) * time.Second)              // after a 5-min pause
+	rep2 := makeRecordsAt(rep2start, 600, 150, 190)                     // 10min @190W, HR 150
+	cool := makeRecordsAt(rep2start.Add(600*time.Second), 180, 120, 90) // 3min Z1 cool-down
 
 	var records []fitpkg.Record
 	records = append(records, warm...)
@@ -694,5 +694,178 @@ func TestCompute_WorkStructure_RealJune2(t *testing.T) {
 	// Whole-file split was 7.33%; trimmed effort window should be clearly lower.
 	if m.HRDriftPct >= 7.0 {
 		t.Errorf("HRDriftPct = %.2f, want < 7.0 (warm-up/cool-down trimmed)", m.HRDriftPct)
+	}
+}
+
+// concatRecords joins record runs into one stream.
+func concatRecords(runs ...[]fitpkg.Record) []fitpkg.Record {
+	var out []fitpkg.Record
+	for _, r := range runs {
+		out = append(out, r...)
+	}
+	return out
+}
+
+// TestCompute_WorkStructure_ErgSessionWithoutPauses is the core regression: an
+// indoor session ridden without ever stopping the timer. Pause-based splitting
+// saw one continuous block here; structure must instead come from the ride's
+// own power steps, resolving 2x20 with a pedalled recovery between the reps.
+func TestCompute_WorkStructure_ErgSessionWithoutPauses(t *testing.T) {
+	base := time.Date(2026, 8, 15, 17, 45, 0, 0, time.UTC)
+	at := func(offsetSec int) time.Time { return base.Add(time.Duration(offsetSec) * time.Second) }
+
+	records := concatRecords(
+		makeRecordsAt(at(0), 600, 120, 140),     // 10min lead-in @140W
+		makeRecordsAt(at(600), 1200, 150, 230),  // 20min rep 1 @230W
+		makeRecordsAt(at(1800), 300, 125, 120),  // 5min recovery @120W, still pedalling
+		makeRecordsAt(at(2100), 1200, 158, 230), // 20min rep 2 @230W
+		makeRecordsAt(at(3300), 600, 130, 140),  // 10min cool-down @140W
+	)
+
+	m := Compute(&fitpkg.ParsedFIT{Records: records}, testZones)
+	if m.WorkSegments == "" {
+		t.Fatal("WorkSegments empty; a 2x20 with no timer pause must still resolve into reps")
+	}
+	var ws WorkStructure
+	if err := json.Unmarshal([]byte(m.WorkSegments), &ws); err != nil {
+		t.Fatalf("unmarshal: %v (raw %s)", err, m.WorkSegments)
+	}
+
+	kinds := map[string]int{}
+	var work []WorkSegment
+	for _, s := range ws.Segments {
+		kinds[s.Kind]++
+		if s.Kind == "work" {
+			work = append(work, s)
+		}
+	}
+	if kinds["work"] != 2 {
+		t.Errorf("work blocks = %d, want 2 (%+v)", kinds["work"], ws.Segments)
+	}
+	if kinds["warmup"] != 1 || kinds["cooldown"] != 1 {
+		t.Errorf("warmup=%d cooldown=%d, want 1 and 1", kinds["warmup"], kinds["cooldown"])
+	}
+	if kinds["recovery"] != 1 {
+		t.Errorf("recovery blocks = %d, want 1 (the pedalled 5min valley between reps)", kinds["recovery"])
+	}
+	if len(ws.Pauses) != 0 {
+		t.Errorf("pauses = %d, want 0 — the timer never stopped", len(ws.Pauses))
+	}
+	for i, s := range work {
+		if s.AvgPower < 225 || s.AvgPower > 235 {
+			t.Errorf("work block %d avg power = %.0fW, want ~230W", i+1, s.AvgPower)
+		}
+	}
+	// Rep-to-rep is measured at matched power (230W vs 230W): HR 150 -> 158.
+	if ws.RepToRepDrift == nil {
+		t.Fatal("RepToRepDrift nil; reps were at matched power so it must be reported")
+	}
+	if *ws.RepToRepDrift < 4 || *ws.RepToRepDrift > 7 {
+		t.Errorf("RepToRepDrift = %.1f%%, want ~5.3%% (HR 150->158)", *ws.RepToRepDrift)
+	}
+	// Headline drift covers the reps only: the warm-up/cool-down HR steps must
+	// not leak in the way the old whole-effort window let them.
+	if m.HRDriftPct < 3 || m.HRDriftPct > 8 {
+		t.Errorf("HRDriftPct = %.2f, want the rep-only figure (~5), not a warm-up-inflated one", m.HRDriftPct)
+	}
+}
+
+// TestCompute_WorkStructure_UnmatchedRepsOmitRepToRep locks in that rep-to-rep
+// drift is withheld when the two efforts weren't at comparable power — the HR
+// difference there is an intensity step, and labelling it "drift" misleads.
+func TestCompute_WorkStructure_UnmatchedRepsOmitRepToRep(t *testing.T) {
+	base := time.Date(2026, 8, 20, 17, 0, 0, 0, time.UTC)
+	at := func(s int) time.Time { return base.Add(time.Duration(s) * time.Second) }
+
+	records := concatRecords(
+		makeRecordsAt(at(0), 600, 120, 140),    // lead-in
+		makeRecordsAt(at(600), 900, 155, 240),  // 15min @240W
+		makeRecordsAt(at(1500), 300, 125, 120), // recovery
+		makeRecordsAt(at(1800), 900, 148, 210), // 15min @210W — still work, but 30W easier
+		makeRecordsAt(at(2700), 600, 128, 140), // cool-down
+	)
+
+	m := Compute(&fitpkg.ParsedFIT{Records: records}, testZones)
+	if m.WorkSegments == "" {
+		t.Fatal("WorkSegments empty; expected structure")
+	}
+	var ws WorkStructure
+	if err := json.Unmarshal([]byte(m.WorkSegments), &ws); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if ws.RepToRepDrift != nil {
+		t.Errorf("RepToRepDrift = %.1f, want omitted (240W vs 185W is not matched effort)", *ws.RepToRepDrift)
+	}
+}
+
+// TestCompute_WorkStructure_RealAug15 validates against the production FIT that
+// prompted this work: a 2x20 @230W ERG session whose only timer stop was a 22s
+// blip mid-rep. That blip must not split a rep, and the reps/recovery must come
+// out of the power steps. Skips when the (git-ignored) fixture isn't present.
+func TestCompute_WorkStructure_RealAug15(t *testing.T) {
+	const path = "../../testdata/fit_files/486964893.fit"
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("fixture %s not present: %v", path, err)
+	}
+	parsed, err := fitpkg.ParseFile(path)
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	m := Compute(parsed, DefaultZoneConfig)
+	if m.WorkSegments == "" {
+		t.Fatal("WorkSegments empty for the Aug 15 ERG interval session")
+	}
+	var ws WorkStructure
+	if err := json.Unmarshal([]byte(m.WorkSegments), &ws); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	kinds := map[string]int{}
+	for _, s := range ws.Segments {
+		kinds[s.Kind]++
+	}
+	if kinds["work"] != 2 {
+		t.Errorf("work blocks = %d, want 2 (2x20 @230W); segments=%+v", kinds["work"], ws.Segments)
+	}
+	if kinds["recovery"] != 1 {
+		t.Errorf("recovery blocks = %d, want 1 (the 5min @120W between reps)", kinds["recovery"])
+	}
+	if len(ws.Pauses) != 0 {
+		t.Errorf("pauses = %d, want 0 — the only stop was 22s, below the break threshold", len(ws.Pauses))
+	}
+	for _, s := range ws.Segments {
+		if s.Kind != "work" {
+			continue
+		}
+		if s.DurMin < 18 || s.DurMin > 22 {
+			t.Errorf("work block duration = %.1f min, want ~20 (a rep must not be cut by the 22s blip)", s.DurMin)
+		}
+		if s.AvgCadence < 60 || s.AvgCadence > 80 {
+			t.Errorf("work block cadence = %.0frpm, want the real ~68-71rpm", s.AvgCadence)
+		}
+	}
+	// Whole-ride split reported 3.21%; rep-only drift is materially lower.
+	if m.HRDriftPct >= 2.5 {
+		t.Errorf("HRDriftPct = %.2f, want < 2.5 (warm-up/recovery/cool-down excluded)", m.HRDriftPct)
+	}
+}
+
+// TestComputeDecoupling_HRDropoutIsNotMeasurable guards a real case from the
+// ride archive: an HR strap that died a third of the way in left the second
+// half with no HR at all, which the naive ratio reported as -100% drift and
+// +100% decoupling. Not measurable must read as 0, not as a dramatic finding.
+func TestComputeDecoupling_HRDropoutIsNotMeasurable(t *testing.T) {
+	withHR := makeRecords(600, 140, 200, 80)
+	noHR := makeRecords(600, 0, 200, 80) // strap dropped: HR 0 = "not recorded"
+
+	drift, dec := computeDecoupling(concatRecords(withHR, noHR))
+	if drift != 0 || dec != 0 {
+		t.Errorf("drift=%.1f decoupling=%.1f, want 0/0 when a half has no HR", drift, dec)
+	}
+
+	// The inverse (strap connects late) must be equally inert.
+	drift, dec = computeDecoupling(concatRecords(noHR, withHR))
+	if drift != 0 || dec != 0 {
+		t.Errorf("drift=%.1f decoupling=%.1f, want 0/0 when the first half has no HR", drift, dec)
 	}
 }
