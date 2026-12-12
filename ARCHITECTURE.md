@@ -127,6 +127,7 @@ progress_analyses table (single saved interpretation + prompts)
 - runs the inbound bot in long-polling mode
 - saves notes and body metrics
 - serves the current athlete profile or replaces it from an uploaded markdown file
+- accepts uploaded `.fit` files (needed for third-party rides such as Rouvy, where Wahoo withholds summary + FIT): `FITAttacher` validates, matches/creates the workout, stores the file, fills NULL summary columns and runs the analysis processor for it
 - provides the outbound sender abstraction used by report delivery
 
 ### `internal/web`
@@ -399,6 +400,7 @@ Implemented commands:
 - `/muscle`
 - `/profile`
 - `/profile set`
+- `/fit` (usage) and `.fit` document upload
 
 Older design-doc commands such as `/status`, `/week`, and `/plan` do not exist in the current implementation.
 

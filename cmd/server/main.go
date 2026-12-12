@@ -112,7 +112,7 @@ func main() {
 				slog.Info("telegram: delivery enabled", "chat_id", chatID)
 			}
 
-			bot, err := telegram.NewBot(cfg.TelegramBotToken, chatID, db.DB(), cfg.AthleteProfilePath)
+			bot, err := telegram.NewBot(cfg.TelegramBotToken, chatID, db.DB(), cfg.AthleteProfilePath, cfg.FITFilesPath, processor)
 			if err != nil {
 				slog.Warn("telegram: bot init failed", "err", err)
 			} else {

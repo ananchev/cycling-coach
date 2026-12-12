@@ -16,9 +16,9 @@ func TestParseRPE(t *testing.T) {
 		{"rpe=7 felt good", 7},
 		{"no rating here", 0},
 		{"", 0},
-		{"rpe 0", 0},   // out of range
-		{"rpe 11", 0},  // out of range
-		{"rpe abc", 0},  // not a number
+		{"rpe 0", 0},     // out of range
+		{"rpe 11", 0},    // out of range
+		{"rpe abc", 0},   // not a number
 		{"torpedo 5", 0}, // "rpe" inside another word — still matches "rpe" substring
 	}
 

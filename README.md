@@ -114,6 +114,10 @@ From Telegram: `/ride <text>`, `/note <text>`, `/weight <kg>`, `/bodyfat <pct>`,
 recent workout. No workout by 23:50 local? A placeholder day is created so the
 timeline stays complete (and is reconciled away if a real ride shows up later).
 
+Rides from third-party apps (e.g. Rouvy) reach Wahoo's API without data or a FIT
+file. Send the exported `.fit` to the bot (optionally captioned `/fit <wahoo_id>`)
+to attach and analyse it.
+
 ### 4. Close blocks, get coached
 
 Hit **Close Block & Generate Next Plan**. The app generates the finished-block

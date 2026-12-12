@@ -24,10 +24,14 @@ type Bot struct {
 	chatID      int64
 	db          *sql.DB
 	profilePath string
+	fit         *FITAttacher
 }
 
 // NewBot creates a Bot that listens for updates from the given chat.
-func NewBot(token string, chatID int64, db *sql.DB, profilePath string) (*Bot, error) {
+//
+// fitFilesPath and proc enable FIT uploads (a .fit document sent to the bot);
+// proc may be nil only in tests that never upload.
+func NewBot(token string, chatID int64, db *sql.DB, profilePath, fitFilesPath string, proc FITProcessor) (*Bot, error) {
 	api, err := tgbotapi.NewBotAPI(token)
 	if err != nil {
 		return nil, fmt.Errorf("telegram.NewBot: %w", err)
@@ -38,6 +42,7 @@ func NewBot(token string, chatID int64, db *sql.DB, profilePath string) (*Bot, e
 		chatID:      chatID,
 		db:          db,
 		profilePath: profilePath,
+		fit:         NewFITAttacher(db, fitFilesPath, proc, nil),
 	}, nil
 }
 
@@ -76,6 +81,13 @@ func (b *Bot) handleMessage(msg *tgbotapi.Message) {
 		return
 	}
 
+	// Documents carry their text in Caption, so msg.IsCommand() is false for
+	// them; route attachments by caption/filename instead.
+	if msg.Document != nil {
+		b.handleDocument(msg)
+		return
+	}
+
 	// Handle commands.
 	if msg.IsCommand() {
 		switch msg.Command() {
@@ -93,6 +105,8 @@ func (b *Bot) handleMessage(msg *tgbotapi.Message) {
 			b.cmdMuscleMass(msg)
 		case "profile":
 			b.cmdProfile(msg)
+		case "fit":
+			b.reply(msg, "Attach a .fit file (e.g. exported from Rouvy) to this message.\nCaption options:\n/fit <wahoo_id> — attach to a specific workout\n/fit <wahoo_id> force — overwrite an existing FIT\nWith no caption the workout is matched by start time (±15 min).")
 		default:
 			b.reply(msg, "Unknown command. Send /help for available commands.")
 		}
@@ -113,6 +127,7 @@ func (b *Bot) cmdHelp(msg *tgbotapi.Message) {
 /muscle <kg> — Log muscle mass
 /profile — View current athlete profile
 /profile set — Replace profile (attach .md file)
+/fit — Attach a ride's FIT file: send a .fit document (optionally captioned "/fit <wahoo_id>")
 
 RPE tip: include "rpe 7" anywhere in your ride or note and it'll be parsed automatically.`
 	b.reply(msg, help)
@@ -264,37 +279,13 @@ func (b *Bot) handleProfileUpload(msg *tgbotapi.Message) {
 		return
 	}
 
-	if !strings.HasSuffix(msg.Document.FileName, ".md") {
+	if !strings.HasSuffix(strings.ToLower(msg.Document.FileName), ".md") {
 		b.reply(msg, "Please attach a .md (markdown) file.")
 		return
 	}
 
-	fileConfig, err := b.api.GetFile(tgbotapi.FileConfig{FileID: msg.Document.FileID})
-	if err != nil {
-		slog.Error("telegram: get file", "err", err)
-		b.reply(msg, "Failed to get file from Telegram.")
-		return
-	}
-
-	fileURL := fileConfig.Link(b.api.Token)
-	req, err := http.NewRequest(http.MethodGet, fileURL, nil)
-	if err != nil {
-		slog.Error("telegram: build download request", "err", err)
-		b.reply(msg, "Failed to download file.")
-		return
-	}
-	resp, err := b.api.Client.Do(req)
-	if err != nil {
-		slog.Error("telegram: download file", "err", err)
-		b.reply(msg, "Failed to download file.")
-		return
-	}
-	defer resp.Body.Close()
-
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		slog.Error("telegram: read file body", "err", err)
-		b.reply(msg, "Failed to read file.")
+	data, ok := b.downloadDocument(msg)
+	if !ok {
 		return
 	}
 
@@ -319,6 +310,97 @@ func (b *Bot) handleProfileUpload(msg *tgbotapi.Message) {
 
 	slog.Info("telegram: profile updated", "backup", backup, "bytes", len(data))
 	b.reply(msg, fmt.Sprintf("Profile updated (%d bytes). Old profile backed up.", len(data)))
+}
+
+// handleDocument routes a message carrying an attachment. The command (if any)
+// comes from the caption: "/profile set" for markdown, "/fit [id] [force]" or
+// no caption at all for FIT uploads.
+func (b *Bot) handleDocument(msg *tgbotapi.Message) {
+	caption := strings.TrimSpace(msg.Caption)
+	name := strings.ToLower(msg.Document.FileName)
+
+	if strings.HasPrefix(caption, "/") {
+		cmd := strings.SplitN(strings.TrimPrefix(strings.Fields(caption)[0], "/"), "@", 2)[0]
+		args := strings.TrimSpace(strings.TrimPrefix(caption, strings.Fields(caption)[0]))
+		switch strings.ToLower(cmd) {
+		case "profile":
+			if strings.EqualFold(args, "set") {
+				b.handleProfileUpload(msg)
+				return
+			}
+		case "fit":
+			// handled below
+		default:
+			b.reply(msg, "Unknown command. Send /help for available commands.")
+			return
+		}
+	}
+
+	if strings.HasSuffix(name, ".fit") {
+		b.handleFITUpload(msg, parseFITCaption(caption))
+		return
+	}
+	b.reply(msg, "Unsupported attachment. Send a .fit file to attach a ride, or a .md file with the caption /profile set.")
+}
+
+func (b *Bot) handleFITUpload(msg *tgbotapi.Message, req FITRequest) {
+	if b.fit == nil || b.fit.proc == nil {
+		b.reply(msg, "FIT upload is not configured.")
+		return
+	}
+	if msg.Document.FileSize > maxFITBytes {
+		b.reply(msg, formatFITError(ErrFITTooLarge))
+		return
+	}
+	data, ok := b.downloadDocument(msg)
+	if !ok {
+		return
+	}
+	res, err := b.fit.Attach(context.Background(), data, req)
+	if err != nil {
+		slog.Warn("telegram: FIT upload failed", "err", err)
+		b.reply(msg, formatFITError(err))
+		return
+	}
+	b.reply(msg, formatFITResult(res))
+}
+
+// downloadDocument fetches the message's attached document from Telegram,
+// replying with an error and returning ok=false on failure.
+func (b *Bot) downloadDocument(msg *tgbotapi.Message) ([]byte, bool) {
+	fileConfig, err := b.api.GetFile(tgbotapi.FileConfig{FileID: msg.Document.FileID})
+	if err != nil {
+		slog.Error("telegram: get file", "err", err)
+		b.reply(msg, "Failed to get file from Telegram.")
+		return nil, false
+	}
+
+	req, err := http.NewRequest(http.MethodGet, fileConfig.Link(b.api.Token), nil)
+	if err != nil {
+		slog.Error("telegram: build download request", "err", err)
+		b.reply(msg, "Failed to download file.")
+		return nil, false
+	}
+	resp, err := b.api.Client.Do(req)
+	if err != nil {
+		slog.Error("telegram: download file", "err", err)
+		b.reply(msg, "Failed to download file.")
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		slog.Error("telegram: download file", "status", resp.StatusCode)
+		b.reply(msg, "Failed to download file.")
+		return nil, false
+	}
+
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxFITBytes+1))
+	if err != nil {
+		slog.Error("telegram: read file body", "err", err)
+		b.reply(msg, "Failed to read file.")
+		return nil, false
+	}
+	return data, true
 }
 
 // saveNote parses the text for RPE, links to the most recent workout, and persists.

@@ -296,6 +296,9 @@ Implemented inbound commands:
 - `/muscle`
 - `/profile`
 - `/profile set`
+- `/fit` (usage) — and sending a `.fit` document (bare, or captioned `/fit <wahoo_id> [force]`) attaches it to a workout
+
+FIT upload exists because third-party apps (e.g. Rouvy) sync to Wahoo but Wahoo's API withholds their summary and FIT file, leaving a header-only `workouts` row. The athlete downloads the FIT from the app and sends it to the bot (`internal/telegram/fit_upload.go`): validated with `internal/fit`, matched to the workout by start time (±15 min, placeholders excluded, rows without a FIT preferred) or by explicit `wahoo_id`, saved as `<FIT_FILES_PATH>/<wahoo_id>.fit`, NULL summary columns filled from the FIT session (API values never overwritten), then processed immediately. No match creates a `manual` workout `fit-upload-<start>` and reconciles the day placeholder. An already-attached FIT is refused unless the caption ends in `force`. Documents carry text in `Caption`, so the bot parses captions itself (this also makes `/profile set` with an attached `.md` work).
 
 Not implemented despite older docs:
 
